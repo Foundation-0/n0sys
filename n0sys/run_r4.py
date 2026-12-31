@@ -11,16 +11,16 @@ modes ("-I -B", "-I -O -B", "-I -B -W error") and requires:
   * an AST lint over ALL .py files under n0sys/ and fixtures/ enforcing
     zero float literals/calls, zero complex literals/calls, zero bare
     assert statements, zero "/" true-division, and, in the runtime library
-    modules (n0sys/{schema,graph,adjudicate,verge_adapter,runner}.py and
+    modules (n0sys/{schema,graph,state,controls,adjudicate,verge_adapter,runner}.py and
     fixtures/*.py), zero eval/exec/subprocess.
 
 Modes:
-  --write   run all gates, then write R4_RECEIPT.json and SHA256SUMS.txt
+  --write   run all gates, then write R4_PHASE0_RECEIPT.json and SHA256SUMS_PHASE0.txt
             (relative paths only, deliverable set: n0sys/*.py, fixtures/*,
             docs/*.md, README.md).
   default / --check
-            read-only verification: re-verify SHA256SUMS.txt against disk,
-            verify R4_RECEIPT.json internal consistency, and re-run all
+            read-only verification: re-verify SHA256SUMS_PHASE0.txt against disk,
+            verify R4_PHASE0_RECEIPT.json internal consistency, and re-run all
             gates comparing fresh results against the recorded receipt.
             Writes nothing.
 
@@ -63,13 +63,15 @@ CLI_PROBES = (("--bogus",), ("-h", "--bogus"))
 RUNTIME_MODULES = (
     "n0sys/schema.py",
     "n0sys/graph.py",
+    "n0sys/state.py",
+    "n0sys/controls.py",
     "n0sys/adjudicate.py",
     "n0sys/verge_adapter.py",
     "n0sys/runner.py",
 )
 LINT_DIRS = ("n0sys", "fixtures")
-RECEIPT_NAME = "R4_RECEIPT.json"
-SUMS_NAME = "SHA256SUMS.txt"
+RECEIPT_NAME = "R4_PHASE0_RECEIPT.json"
+SUMS_NAME = "SHA256SUMS_PHASE0.txt"
 
 # Home-path leak marker, constructed so the literal never appears in source.
 HOME_MARKER = os.sep + "home" + os.sep
@@ -124,7 +126,7 @@ def _sha256_file(path):
 
 
 def _deliverable_files():
-    """Deliverable set for SHA256SUMS.txt."""
+    """Deliverable set for SHA256SUMS_PHASE0.txt."""
     files = []
     for name in sorted(os.listdir(os.path.join(ROOT, "n0sys"))):
         if name.endswith(".py"):

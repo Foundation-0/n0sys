@@ -10,6 +10,7 @@ tampering with stored records is detected and rejected.
 
 import copy
 
+from .state import adjudication_state_hash, adjudication_transfer_state_hash
 from .schema import (
     CONFLICT_KINDS,
     EDGE_KINDS,
@@ -129,6 +130,14 @@ class EvidenceGraph:
             self._edges[key]
             for key in sorted(self._edges, key=lambda k: (self._edges[k].seq, k))
         )
+
+    def adjudication_state_hash(self, node_id):
+        """Live node cache key under a fixed verifier policy."""
+        return adjudication_state_hash(self, node_id)
+
+    def adjudication_transfer_state_hash(self, edge_id):
+        """Live key for a recorded transfer, including both endpoint states."""
+        return adjudication_transfer_state_hash(self, edge_id)
 
     def upstream_closure(self, node_id):
         """(node_ids, edge_ids) of the transitive upstream proof-DAG closure."""

@@ -19,7 +19,7 @@ flowchart LR
 
 ## Status
 
-Phase 0, the deterministic control layer for the first experiment, is implemented on this branch. The matched-budget comparison on a frozen Math0 corpus remains a research proposal; the deterministic known-answer and misleading-connection controls now exist and pass. See [experiment design](#first-experiment-can-it-discover-a-connection-we-did-not-explicitly-give-it).
+Phase 0 and Phase 1, the deterministic control layers for the first experiment, are implemented on this branch. The matched-budget comparison on a frozen Math0 corpus remains a research proposal; the deterministic known-answer and misleading-connection controls now exist and pass. See [experiment design](#first-experiment-can-it-discover-a-connection-we-did-not-explicitly-give-it).
 
 ## Phase 0 deterministic controls
 
@@ -53,6 +53,29 @@ python3 -I -B n0sys/run_r4.py --check
 Current results: 65/65 independent checks pass, 79/79 in-memory mutants are killed with zero survivors, 15/15 forged exact-rational Q_Schur certificates are rejected, and the R4 harness reproduces byte-identical output across three isolated interpreter modes.
 
 Three adversarial edge cases found during review are fixed and covered by regression checks: a fail-open transfer gate, caller-data aliasing in stored records, and malformed certificate fields bypassing pre-checks.
+
+## Phase 1 deterministic controls
+
+Phase 1 adds constructed deterministic structural controls and impossibility witnesses on top of Phase 0. These are known-answer engineering controls over finite specified operators, not an empirical model or retrieval benchmark; the matched-budget discovery experiment above remains open.
+
+- `n0sys/state.py`, `n0sys/controls.py`: live adjudication state hashes (`adjudication_state_hash`, `adjudication_transfer_state_hash`) for use as cache keys, plus the typed global-closure control arm.
+
+- `fixtures_phase1/`: four known-answer fixtures (F5 singleton calibration split, F6 pairwise-blind global closure, F7 threshold impossibility witness, F8 retraction cache invalidation).
+
+- `benchmark_phase1.py`, `verify_phase1.py`, `mutate_phase1.py`, `run_r4.py`: a four-arm deterministic benchmark over all eight fixtures, an independent audit that shares no code with the package, an in-memory mutation suite, and the combined receipt harness.
+
+- Receipts split into `R4_PHASE0_RECEIPT.json` with `SHA256SUMS_PHASE0.txt` (legacy Phase 0 harness) and `R4_RECEIPT.json` with `SHA256SUMS.txt` (combined harness).
+
+Verify from the repository root:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+python3 -I -B run_r4.py --check
+```
+
+Current results: the typed live-state arm answers 134/134 decisions correctly. The best scalar threshold arm answers 95/134, the local-only arm 118/134, and the proof-hash cache arm 122/134 with 12 stale approvals after an upstream retraction.
+
+Phase 0 remains at 65/65 checks and 79/79 mutants killed; Phase 1 adds 2,539/2,539 independent comparisons and 91/91 mutants killed. See [PHASE1_REPORT.md](PHASE1_REPORT.md) for the full scorecard, the cache-invalidation witness and the scope limits.
 
 ## Research architecture
 
@@ -102,7 +125,7 @@ Start with deterministic fixtures (Verge Schur optimum 9/2; conflicting conditio
 
 ## Initial deliverables
 
-Delivered in Phase 0: the versioned graph schema, deterministic fixtures, the bounded research runner with pluggable retrieval and Verge interfaces, and reproducible receipts. Remaining: the preregistered matched-budget experiment. Start CPU-only with no external service credentials. No claim of general intelligence or discovery until evidence supports it.
+Delivered in Phase 0 and Phase 1: the versioned graph schema, deterministic fixtures, the bounded research runner with pluggable retrieval and Verge interfaces, live adjudication state hashes, and reproducible receipts. Remaining: the preregistered matched-budget experiment. Start CPU-only with no external service credentials. No claim of general intelligence or discovery until evidence supports it.
 
 ## Project origin
 

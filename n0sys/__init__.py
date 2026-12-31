@@ -1,4 +1,4 @@
-"""n0sys Phase 0: append-only content-addressed evidence graph.
+"""n0sys: append-only content-addressed evidence graph.
 
 Public package surface: the canonical schema (ClaimNode, EvidenceEdge,
 GraphInvariantError), the append-only EvidenceGraph with fail-closed
@@ -29,6 +29,7 @@ from .schema import (
     validate_pure_json,
 )
 from .graph import EvidenceGraph
+from .state import adjudication_state_hash, adjudication_transfer_state_hash
 from .adjudicate import (
     STATUSES,
     STATUS_ABSTAIN_INCOMPLETE_CLOSURE,
@@ -70,6 +71,8 @@ __all__ = [
     "recompute_edge_id",
     "compute_closure_hash",
     "EvidenceGraph",
+    "adjudication_state_hash",
+    "adjudication_transfer_state_hash",
     "AdjudicationResult",
     "ClosureResult",
     "STATUSES",
