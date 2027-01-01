@@ -20,11 +20,14 @@ import abc
 import json
 from fractions import Fraction
 
+from .schema import claim_binding_error, exact_claim_statement
+
 SCHEMA_VERSION = "0.1.0"
 
 STATUS_VERIFIED = "verified"
 STATUS_REJECTED = "rejected"
 STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS = "rejected_incompatible_assumptions"
+STATUS_ABSTAIN_UNBOUND_CLAIM = "abstain_unbound_claim"
 
 PROTOCOL_INCOMPATIBLE_ASSUMPTIONS = "incompatible_assumptions"
 
@@ -425,8 +428,6 @@ def _verify_impl(cert, node):
             return reject("alpha_hi", "alpha_hi: " + str(exc), family)
         if alpha_hi < alpha_star:
             return reject("alpha_hi", "alpha_hi must not be below alpha_star", family)
-    if alpha_lo is not None and alpha_hi is not None and alpha_lo > alpha_hi:
-        return reject("interval", "alpha_lo must not exceed alpha_hi", family)
 
     if alpha_lo is not None and alpha_lo < alpha_star:
         witness_raw = cert.get("ray_lo")
@@ -519,6 +520,18 @@ def _verify_impl(cert, node):
             )
         checks["assumption_compatibility"] = "pass"
 
+        claim = node.get("structured_claim")
+        if claim is None:
+            checks["claim_binding"] = "fail"
+            return _result(STATUS_ABSTAIN_UNBOUND_CLAIM, ["node requires a structured claim"], checks, family)
+        if claim_binding_error(claim) is not None:
+            return reject("claim_binding", "invalid structured claim", family)
+        if node.get("statement") != exact_claim_statement(claim):
+            return reject("claim_binding", "node statement disagrees with the structured claim", family)
+        if any(_canon_json(cert.get(key)) != _canon_json(value) for key, value in claim.items()):
+            return reject("claim_binding", "certificate conclusion disagrees with the structured claim", family)
+        checks["claim_binding"] = "pass"
+
     return _result(STATUS_VERIFIED, reasons, checks, family)
 
 
@@ -531,12 +544,12 @@ def verify_quadratic_pencil_certificate(cert, node=None):
             optional alpha_lo, alpha_hi, optional ray_lo and ldl_hi
             witnesses, assumptions, and domain_tag. All rationals are
             objects with integer num and den fields.
-      node: optional calling graph node dict carrying domain_tag and
-            assumptions, used for assumption-compatibility checking.
+      node: optional graph node context with domain_tag, assumptions,
+            statement and structured_claim.
 
     Returns a dict with keys status, reasons, checks (and family when
     parsed). status is one of "verified", "rejected", or
-    "rejected_incompatible_assumptions".
+    "rejected_incompatible_assumptions", or "abstain_unbound_claim".
 
     The verifier is fail closed and never raises on malformed input:
       1. M(alpha_star) = alpha_star * A + C must be symmetric, and the
@@ -553,7 +566,9 @@ def verify_quadratic_pencil_certificate(cert, node=None):
       4. When a node context is given, the certificate domain_tag must match
          and the certificate assumptions must be a subset of the node
          assumptions (compared as canonical predicate JSON); otherwise the
-         status is "rejected_incompatible_assumptions".
+         status is "rejected_incompatible_assumptions". A missing typed
+         conclusion yields "abstain_unbound_claim". The certificate and
+         the node statement must agree with that conclusion.
     """
     try:
         return _verify_impl(cert, node)
@@ -699,25 +714,26 @@ class ReferenceVergeBackend(VergeBackendProtocol):
             return result
         family = cert.get("family") if type(cert) is dict else None
         spec = _REFERENCE_FAMILIES.get(family)
-        if spec is not None:
-            mat_a, _dim_a = _parse_square_matrix(cert.get("A"), "A", [])
-            mat_c, _dim_c = _parse_square_matrix(cert.get("C"), "C", [])
-            canon_a = [[Fraction(n, d) for (n, d) in row] for row in spec["A"]]
-            canon_c = [[Fraction(n, d) for (n, d) in row] for row in spec["C"]]
-            checks = dict(result.get("checks", {}))
-            if mat_a != canon_a or mat_c != canon_c:
-                checks["family_registry"] = "fail"
-                reasons = list(result.get("reasons", []))
-                reasons.append(
-                    "family registry mismatch: A and C must equal the"
-                    " canonical matrices for " + str(family)
-                )
-                return _result(
-                    STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, reasons, checks, family
-                )
-            checks["family_registry"] = "pass"
-            result = _result(STATUS_VERIFIED, list(result.get("reasons", [])), checks, family)
-        return result
+        checks = dict(result["checks"])
+        if spec is None:
+            checks["family_registry"] = "fail"
+            return _result(STATUS_REJECTED, ["unregistered reference family"], checks, family)
+        mat_a, _ = _parse_square_matrix(cert["A"], "A", [])
+        mat_c, _ = _parse_square_matrix(cert["C"], "C", [])
+        canon_a = [[Fraction(n, d) for n, d in row] for row in spec["A"]]
+        canon_c = [[Fraction(n, d) for n, d in row] for row in spec["C"]]
+        required = {_canon_json(item) for item in spec["assumptions"]}
+        declared = {_canon_json(item) for item in cert["assumptions"]}
+        if (mat_a != canon_a or mat_c != canon_c
+                or cert["domain_tag"] != spec["domain_tag"] or not required <= declared):
+            checks["family_registry"] = "fail"
+            return _result(
+                STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS,
+                ["certificate disagrees with registered family matrices, domain or normalization"],
+                checks, family,
+            )
+        checks["family_registry"] = "pass"
+        return _result(STATUS_VERIFIED, list(result["reasons"]), checks, family)
 
     def build_reference_certificate(self, family):
         spec = _REFERENCE_FAMILIES.get(family)

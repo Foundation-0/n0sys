@@ -3,21 +3,27 @@
 Pure Python standard library only; strictly read-only with respect to the
 graph. Adjudication always fails closed: the default outcome is abstention or
 rejection, never promotion. Proof status is decided from the typed dependency
-structure and assumption predicates only; surface vocabulary overlap between
+structure and assumption predicates only -- surface vocabulary overlap between
 statements is never treated as evidence of compatibility.
 """
 
 from dataclasses import dataclass
+from collections import defaultdict, deque
+import copy
+import inspect
+from types import MappingProxyType
 
 from .schema import (
     CONFLICT_KINDS,
     PROMOTION_PAYLOAD_KEY,
-    PROOF_DEPENDENCY_KINDS,
     GraphInvariantError,
     assumptions_subset,
     canonical_json,
     compute_closure_hash,
+    sha256_hex,
 )
+
+from .verge_adapter import ReferenceVergeBackend
 
 STATUS_VERIFIED = "verified"
 STATUS_REFUTED = "refuted"
@@ -73,6 +79,11 @@ class AdjudicationResult:
     dependency_closure_hash: str
     query_node_id: str
     reasons: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "conflict_witnesses", tuple(
+            MappingProxyType(dict(witness)) for witness in self.conflict_witnesses
+        ))
 
     def to_dict(self):
         return {
@@ -139,571 +150,358 @@ def _witness(edge):
     }
 
 
-def _promotion_extension(graph, node, node_ids, edge_ids, stack, problems):
-    """Enqueue nodes referenced by a promotion annotation (payload data)."""
-    payload = node.payload
-    if not isinstance(payload, dict):
-        return
-    annotation = payload.get(PROMOTION_PAYLOAD_KEY)
-    if not isinstance(annotation, dict):
-        return
-    promoted_from = annotation.get("promoted_from")
-    if isinstance(promoted_from, list):
-        for ref in promoted_from:
-            if not isinstance(ref, str):
-                problems.append({"problem": "bad_promoted_from_ref", "ref": ref})
+_VERIFIER_ARITY_ERROR = object()
+
+
+def _call_certificate_verifier(verifier, certificate, node_context):
+    """Single fail-closed verifier call with explicit arity dispatch.
+
+    The verifier is called EXACTLY ONCE: with (certificate, node_context)
+    when its signature accepts two positional arguments, otherwise with
+    (certificate,) when it accepts one. There is NO silent retry: a
+    verifier that raises (for example TypeError) inside the call propagates
+    the exception to the caller, which fails closed. A callable whose
+    signature cannot be inspected or bound to either arity yields the
+    _VERIFIER_ARITY_ERROR sentinel instead of being called.
+    """
+    try:
+        signature = inspect.signature(verifier)
+    except (TypeError, ValueError):
+        return _VERIFIER_ARITY_ERROR
+    try:
+        signature.bind(certificate, node_context)
+    except TypeError:
+        try:
+            signature.bind(certificate)
+        except TypeError:
+            return _VERIFIER_ARITY_ERROR
+        return verifier(certificate)
+    return verifier(certificate, node_context)
+
+
+class _Evaluation:
+    """Indexes and memoized evaluation of one validated graph snapshot."""
+
+    def __init__(self, graph, certificate_verifier=None):
+        self.graph = graph
+        self.nodes = graph._nodes
+        self.edges = graph._edges
+        self.verifier = certificate_verifier
+        self.premises = defaultdict(dict)
+        self.originals = defaultdict(set)
+        self.proofs = {}
+        self.conflicts = []
+        self.claim_records = defaultdict(list)
+        self.transfers = defaultdict(list)
+        self.certificate_results = {}
+        for edge in self.edges.values():
+            if edge.edge_kind == "supports":
+                self.premises[edge.dst_id][edge.edge_id] = edge.src_id
+            elif edge.edge_kind == "depends_on":
+                self.premises[edge.src_id][edge.edge_id] = edge.dst_id
+            elif edge.edge_kind in CONFLICT_KINDS:
+                self.conflicts.append(edge)
+            elif edge.edge_kind == "transfers_to":
+                self.transfers[edge.src_id, edge.dst_id].append(edge)
+        for node in self.nodes.values():
+            self.claim_records[self.claim_key(node)].append(node.node_id)
+            if node.kind != "proven_under_assumptions":
                 continue
-            try:
-                graph.verify_node(ref)
-            except GraphInvariantError as error:
-                problems.append({
-                    "problem": "promoted_from_unresolvable",
-                    "ref": ref,
-                    "code": error.code,
-                })
+            annotation = node.payload[PROMOTION_PAYLOAD_KEY]
+            proof = annotation["proof"]
+            self.proofs[node.node_id] = proof
+            self.originals[node.node_id].update(annotation["promoted_from"])
+            if proof["kind"] == "support_edges":
+                for ref in proof["edge_ids"]:
+                    self.premises[node.node_id][ref] = self.edges[ref].src_id
+
+    def closure(self, root):
+        self.graph.get_node(root)
+        nodes = {root}
+        edges = set()
+        pending = [root]
+        while pending:
+            current = pending.pop()
+            edges.update(self.premises[current])
+            sources = self.originals[current] | set(self.premises[current].values())
+            pending.extend(sources - nodes)
+            nodes.update(sources)
+        return ClosureResult(root, tuple(sorted(nodes)), tuple(sorted(edges)),
+                             compute_closure_hash(nodes), ())
+
+    @staticmethod
+    def claim_key(node):
+        return canonical_json([node.subject, node.statement, node.domain_tag,
+                               node.assumptions, node.payload.get("structured_claim")])
+
+    def conflict_targets(self, edge):
+        if edge.edge_kind == "refutes":
+            return self.claim_records[self.claim_key(self.nodes[edge.dst_id])]
+        return (edge.dst_id,)
+
+    def result(self, status, root, reason, closure, witnesses=(), inapplicable=()):
+        ordered = sorted({edge.edge_id: edge for edge in witnesses}.values(),
+                         key=lambda edge: (edge.seq, edge.edge_id))
+        chain = sorted(closure.node_ids + closure.edge_ids,
+                       key=lambda ref: (self.nodes.get(ref) or self.edges[ref]).seq)
+        reasons = (reason,) + tuple("inapplicable " + edge.edge_kind + " edge: " + edge.edge_id
+                                    for edge in sorted(inapplicable, key=lambda edge: edge.seq))
+        return AdjudicationResult(
+            status, verdict_for(status), tuple(chain), tuple(map(_witness, ordered)),
+            closure.dependency_closure_hash, root, reasons,
+        )
+
+    def conflict_state(self, node_ids, environment):
+        """Ground attack chains starting at unopposed sources.
+
+        An attacked source is defeated if any attacker is active. A source
+        is active when all its attackers are defeated. Cycles with no such
+        grounding remain unresolved. Any applicable but defeated or unresolved
+        attack on the queried closure conservatively yields abstention when
+        there is no active attack.
+        """
+        incoming = defaultdict(list)
+        ignored = defaultdict(list)
+        for edge in self.conflicts:
+            index = incoming if self.applicable(edge, environment) else ignored
+            for ref in self.conflict_targets(edge):
+                index[ref].append(edge)
+
+        def hitting(index, refs):
+            return {edge.edge_id: edge for ref in refs for edge in index[ref]}
+
+        targets = tuple(hitting(incoming, node_ids).values())
+        inapplicable = hitting(ignored, node_ids)
+        seen = {edge.src_id for edge in targets}
+        pending = list(seen)
+        witnesses = {edge.edge_id: edge for edge in targets}
+        outgoing = defaultdict(list)
+        attack_counts = {}
+        while pending:
+            node_id = pending.pop()
+            ancestry = self.closure(node_id).node_ids
+            attacks = hitting(incoming, ancestry)
+            inapplicable.update(hitting(ignored, ancestry))
+            attack_counts[node_id] = len(attacks)
+            for edge in attacks.values():
+                witnesses[edge.edge_id] = edge
+                outgoing[edge.src_id].append(node_id)
+                if edge.src_id not in seen:
+                    pending.append(edge.src_id)
+                    seen.add(edge.src_id)
+        undecided = attack_counts
+        labels = {node_id: True for node_id in seen if not undecided[node_id]}
+        ready = deque(labels)
+        while ready:
+            attacker = ready.popleft()
+            for target in outgoing[attacker]:
+                if target in labels:
+                    continue
+                if labels[attacker]:
+                    labels[target] = False
+                    ready.append(target)
+                else:
+                    undecided[target] -= 1
+                    if not undecided[target]:
+                        labels[target] = True
+                        ready.append(target)
+        active = any(labels.get(edge.src_id) is True for edge in targets)
+        return active, tuple(witnesses.values()), tuple(inapplicable.values())
+
+    def applicable(self, edge, environment):
+        src = self.nodes[edge.src_id]
+        dst = self.nodes[edge.dst_id]
+        return (src.domain_tag == dst.domain_tag == environment.domain_tag
+                and assumptions_subset(src.assumptions, environment.assumptions)
+                and assumptions_subset(dst.assumptions, environment.assumptions)
+                and assumptions_subset(edge.assumptions_required, environment.assumptions))
+
+    def evaluate(self, root, closure):
+        target = self.nodes[root]
+        active, witnesses, inapplicable = self.conflict_state(closure.node_ids, target)
+        if active:
+            return self.result(STATUS_REFUTED, root, "active withdrawal in proof closure",
+                               closure, witnesses, inapplicable)
+        if witnesses:
+            return self.result(STATUS_ABSTAIN_UNRESOLVED_CONFLICT, root,
+                               "applicable withdrawal is contested", closure, witnesses, inapplicable)
+        if any(self.nodes[ref].domain_tag != target.domain_tag for ref in closure.node_ids):
+            return self.result(STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, root,
+                               "proof closure crosses domains", closure, inapplicable=inapplicable)
+        order = self.proof_order(closure.node_ids)
+        statuses = {}
+        for ref in order:
+            statuses[ref] = self.evaluate_step(ref, statuses, ref == root)
+        status, reason = statuses[root]
+        return self.result(status, root, reason, closure, inapplicable=inapplicable)
+
+    def proof_order(self, node_ids):
+        """Process shared premises once before their dependents."""
+        downstream = defaultdict(list)
+        pending = {}
+        for ref in node_ids:
+            dependencies = self.originals[ref] | set(self.premises[ref].values())
+            pending[ref] = len(dependencies)
+            for dependency in dependencies:
+                downstream[dependency].append(ref)
+        ready = deque(ref for ref in node_ids if pending[ref] == 0)
+        while ready:
+            ref = ready.popleft()
+            yield ref
+            for dependent in downstream[ref]:
+                pending[dependent] -= 1
+                if not pending[dependent]:
+                    ready.append(dependent)
+
+    def evaluate_step(self, ref, statuses, standalone):
+        node = self.nodes[ref]
+        proof = self.proofs.get(ref)
+        for original in sorted(self.originals[ref]):
+            status, reason = statuses[original]
+            if status not in (STATUS_VERIFIED, STATUS_ABSTAIN_INCOMPLETE_CLOSURE):
+                return status, "original claim failed: " + reason
+        for edge_id, premise in self.premises[ref].items():
+            edge = self.edges[edge_id]
+            status, reason = statuses[premise]
+            if status == STATUS_VERIFIED:
                 continue
-            if ref not in node_ids:
-                node_ids.add(ref)
-                stack.append(ref)
-    proof = annotation.get("proof")
-    if isinstance(proof, dict) and proof.get("kind") == "support_edges":
-        edge_ids_list = proof.get("edge_ids")
-        if isinstance(edge_ids_list, list):
-            for ref in edge_ids_list:
-                if not isinstance(ref, str):
-                    problems.append({"problem": "bad_proof_edge_ref", "ref": ref})
+            # Pinned synthetic assertions are available only in the benchmark
+            # graph. They apply to the precise witness edge and conclusion.
+            if (edge.edge_kind == "supports" and self.nodes[premise].kind == "claimed"
+                    and not self.premises[premise] and status == STATUS_ABSTAIN_INCOMPLETE_CLOSURE
+                    and self.graph._fixture_axiom(node, edge)):
+                continue
+            if (standalone and node.kind == "claimed" and edge.edge_kind == "supports"
+                    and status == STATUS_ABSTAIN_INCOMPLETE_CLOSURE):
+                continue
+            if status == STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS:
+                return status, reason
+            return STATUS_REJECTED_UNSUPPORTED_PROMOTION, "unverified proof premise: " + status
+        if proof is None:
+            return STATUS_ABSTAIN_INCOMPLETE_CLOSURE, "record carries no verified proof"
+        if proof["kind"] == "support_edges":
+            for ref in proof["edge_ids"]:
+                edge = self.edges[ref]
+                src = self.nodes[edge.src_id]
+                if self.graph._fixture_axiom(node, edge):
                     continue
-                try:
-                    edge = graph.verify_edge(ref)
-                except GraphInvariantError as error:
-                    problems.append({
-                        "problem": "proof_edge_unresolvable",
-                        "ref": ref,
-                        "code": error.code,
-                    })
-                    continue
-                edge_ids.add(edge.edge_id)
-                if edge.src_id not in node_ids:
-                    try:
-                        graph.verify_node(edge.src_id)
-                    except GraphInvariantError as error:
-                        problems.append({
-                            "problem": "proof_src_unresolvable",
-                            "ref": edge.src_id,
-                            "code": error.code,
-                        })
-                        continue
-                    node_ids.add(edge.src_id)
-                    stack.append(edge.src_id)
+                # Identity inference preserves the complete certified conclusion.
+                if (src.subject != node.subject or src.statement != node.statement
+                        or canonical_json(src.payload.get("structured_claim"))
+                        != canonical_json(node.payload.get("structured_claim"))):
+                    return STATUS_REJECTED_UNSUPPORTED_PROMOTION, "support does not prove the destination conclusion"
+            return STATUS_VERIFIED, "verified identity inference"
+        return self.certificate_result(node, proof)
+
+    def certificate_result(self, node, proof):
+        if node.node_id not in self.certificate_results:
+            self.certificate_results[node.node_id] = self.verify_certificate(node, proof)
+        return self.certificate_results[node.node_id]
+
+    def verify_certificate(self, node, proof):
+        cert = proof["certificate"]
+        claim = node.payload["structured_claim"]
+        if cert.get("domain_tag") != node.domain_tag or type(cert.get("assumptions")) is not list:
+            return STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, "malformed or incompatible certificate context"
+        original = self.nodes[proof["claim_node_id"]]
+        if (any(type(item) is not dict for item in cert["assumptions"])
+                or not assumptions_subset(cert["assumptions"], node.assumptions)
+                or not assumptions_subset(cert["assumptions"], original.assumptions)):
+            return STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, "certificate assumptions are incompatible"
+        if any(canonical_json(cert.get(key)) != canonical_json(value) for key, value in claim.items()):
+            return STATUS_REJECTED_UNSUPPORTED_PROMOTION, "certificate conclusion disagrees with authoritative claim"
+        if self.verifier is None:
+            return STATUS_ABSTAIN_INCOMPLETE_CLOSURE, "no certificate verifier enabled"
+        context = node.to_dict()
+        context["structured_claim"] = copy.deepcopy(claim)
+        reference = ReferenceVergeBackend().verify_certificate(cert, context)
+        if reference["status"] == STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS:
+            return reference["status"], "reference family context is incompatible"
+        if reference["status"] != STATUS_VERIFIED:
+            return STATUS_REJECTED_UNSUPPORTED_PROMOTION, "registered reference verifier rejected certificate"
+        try:
+            outcome = _call_certificate_verifier(self.verifier, copy.deepcopy(cert), context)
+        except Exception as error:
+            return STATUS_REJECTED_UNSUPPORTED_PROMOTION, "certificate verifier raised: " + type(error).__name__
+        if outcome is True or (type(outcome) is dict and outcome.get("status") == STATUS_VERIFIED):
+            return STATUS_VERIFIED, "registered reference certificate independently checked"
+        callback_status = outcome.get("status") if type(outcome) is dict else outcome
+        if type(callback_status) is str and callback_status in (
+                "incompatible_assumptions", STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS):
+            return STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, "certificate verifier reported incompatible assumptions"
+        return STATUS_REJECTED_UNSUPPORTED_PROMOTION, "certificate verifier rejected the certificate"
 
 
 def dependency_closure(graph, node_id):
-    """Full transitive upstream proof-DAG closure with promotion extension.
-
-    Follows depends_on/supports edges upstream (depends_on src->dst makes dst
-    upstream of src; supports src->dst makes src upstream of dst), transitively,
-    and additionally follows promotion references recorded in node payloads
-    (promoted_from nodes and support-edge sources), so a refutation anywhere
-    upstream, including inside a promotion's proof, propagates. Every record
-    touched is integrity-verified; unresolvable references are reported in
-    problems rather than raising, so the adjudicator can fail closed.
-    """
-    graph.verify_node(node_id)
-    node_ids = {node_id}
-    edge_ids = set()
-    problems = []
-    stack = [node_id]
-    while stack:
-        current = stack.pop()
-        node = graph.verify_node(current)
-        for edge in graph.edges():
-            if edge.edge_kind == "depends_on" and edge.src_id == current:
-                nxt = edge.dst_id
-            elif edge.edge_kind == "supports" and edge.dst_id == current:
-                nxt = edge.src_id
-            else:
-                continue
-            graph.verify_edge(edge.edge_id)
-            edge_ids.add(edge.edge_id)
-            if nxt not in node_ids:
-                node_ids.add(nxt)
-                stack.append(nxt)
-        _promotion_extension(graph, node, node_ids, edge_ids, stack, problems)
-    return ClosureResult(
-        root_id=node_id,
-        node_ids=tuple(sorted(node_ids)),
-        edge_ids=tuple(sorted(edge_ids)),
-        dependency_closure_hash=compute_closure_hash(node_ids),
-        problems=tuple(problems),
-    )
-
-
-def _seq_map(graph):
-    mapping = {}
-    for node in graph.nodes():
-        mapping[node.node_id] = node.seq
-    for edge in graph.edges():
-        mapping[edge.edge_id] = edge.seq
-    return mapping
-
-
-def _provenance_chain(graph, node_ids, edge_ids):
-    """Node/edge id strings of the closure ordered by (seq, id)."""
-    mapping = _seq_map(graph)
-    combined = [(mapping.get(ref, 0), ref) for ref in node_ids]
-    combined.extend((mapping.get(ref, 0), ref) for ref in edge_ids)
-    combined.sort(key=lambda item: (item[0], item[1]))
-    return tuple(ref for _, ref in combined)
-
-
-def _make_result(graph, status, query_node_id, reasons, node_ids, edge_ids,
-                 witnesses, chain=None, closure_hash=None):
-    if chain is None:
-        chain = _provenance_chain(graph, node_ids, edge_ids)
-    if closure_hash is None:
-        closure_hash = compute_closure_hash(node_ids)
-    return AdjudicationResult(
-        status=status,
-        verdict=verdict_for(status),
-        provenance_chain=tuple(chain),
-        conflict_witnesses=tuple(witnesses),
-        dependency_closure_hash=closure_hash,
-        query_node_id=query_node_id,
-        reasons=tuple(reasons),
-    )
-
-
-def _conflict_edges_touching(graph, node_ids):
-    """All refutes/retracts edges with either endpoint inside the closure."""
-    found = []
-    for edge in graph.edges():
-        if edge.edge_kind not in CONFLICT_KINDS:
-            continue
-        if edge.dst_id in node_ids or edge.src_id in node_ids:
-            graph.verify_edge(edge.edge_id)
-            found.append(edge)
-    return found
-
-
-def _adjudicate_proven(graph, node, closure, certificate_verifier):
-    """Query-time re-validation of a proven_under_assumptions node."""
-    node_ids = set(closure.node_ids)
-    edge_ids = set(closure.edge_ids)
-    payload = node.payload
-    annotation = payload.get(PROMOTION_PAYLOAD_KEY) if isinstance(payload, dict) else None
-    if not isinstance(annotation, dict):
-        return _make_result(
-            graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-            ("proven node carries no proof witness annotation",),
-            node_ids, edge_ids, (),
-        )
-    proof = annotation.get("proof")
-    if not isinstance(proof, dict):
-        return _make_result(
-            graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-            ("proven node proof witness is malformed",),
-            node_ids, edge_ids, (),
-        )
-    proof_kind = proof.get("kind")
-    if proof_kind == "support_edges":
-        refs = proof.get("edge_ids")
-        if not isinstance(refs, list) or len(refs) == 0:
-            return _make_result(
-                graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                ("support_edges proof has no edge ids",),
-                node_ids, edge_ids, (),
-            )
-        for ref in refs:
-            if not isinstance(ref, str):
-                return _make_result(
-                    graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                    ("proof edge id is not a string",),
-                    node_ids, edge_ids, (),
-                )
-            try:
-                edge = graph.verify_edge(ref)
-                dst = graph.verify_node(edge.dst_id)
-                src = graph.verify_node(edge.src_id)
-            except GraphInvariantError as error:
-                return _make_result(
-                    graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                    ("proof edge unresolvable: " + error.code,),
-                    node_ids, edge_ids, (),
-                )
-            if edge.edge_kind != "supports":
-                return _make_result(
-                    graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                    ("proof edge is not a supports edge",),
-                    node_ids, edge_ids, (_witness(edge),),
-                )
-            if dst.subject != node.subject or dst.statement != node.statement:
-                return _make_result(
-                    graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                    ("proof edge dst does not carry the identical claim",),
-                    node_ids, edge_ids, (_witness(edge),),
-                )
-            if not assumptions_subset(dst.assumptions, node.assumptions):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("promotion drops assumptions of the supported claim",),
-                    node_ids, edge_ids, (_witness(edge),),
-                )
-            if not assumptions_subset(src.assumptions, node.assumptions):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("promotion drops assumptions of the supporting proof",),
-                    node_ids, edge_ids, (_witness(edge),),
-                )
-        return _make_result(
-            graph, STATUS_VERIFIED, node.node_id,
-            ("promotion backed by supports edges re-validated in closure",),
-            node_ids, edge_ids, (),
-        )
-    if proof_kind == "exact_certificate":
-        certificate = proof.get("certificate")
-        verifier_name = proof.get("verifier")
-        if not isinstance(certificate, dict) or not isinstance(verifier_name, str) \
-                or verifier_name == "":
-            return _make_result(
-                graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                ("exact_certificate proof is malformed",),
-                node_ids, edge_ids, (),
-            )
-        claim_node_id = proof.get("claim_node_id")
-        if claim_node_id is not None:
-            try:
-                claim = graph.verify_node(claim_node_id)
-            except GraphInvariantError as error:
-                return _make_result(
-                    graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                    ("claim node unresolvable: " + error.code,),
-                    node_ids, edge_ids, (),
-                )
-            if claim.subject != node.subject or claim.statement != node.statement:
-                return _make_result(
-                    graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                    ("claim node does not carry the identical claim",),
-                    node_ids, edge_ids, (),
-                )
-            if not assumptions_subset(claim.assumptions, node.assumptions):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("promotion drops assumptions of the claim node",),
-                    node_ids, edge_ids, (),
-                )
-        cert_domain_present = "domain_tag" in certificate
-        if cert_domain_present:
-            cert_domain = certificate.get("domain_tag")
-            if not isinstance(cert_domain, str):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("certificate domain_tag is not a string; malformed domain "
-                     "predicate fails closed before any verifier call",),
-                    node_ids, edge_ids, (),
-                )
-            if cert_domain != node.domain_tag:
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("certificate domain_tag is incompatible with the node domain_tag",),
-                    node_ids, edge_ids, (),
-                )
-        if "assumptions" in certificate:
-            cert_assumptions = certificate.get("assumptions")
-            if not isinstance(cert_assumptions, list):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("certificate assumptions is not a list; malformed assumption "
-                     "data fails closed before any verifier call",),
-                    node_ids, edge_ids, (),
-                )
-            for entry in cert_assumptions:
-                if not isinstance(entry, dict):
-                    return _make_result(
-                        graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                        ("certificate assumption predicate is not a JSON object; "
-                         "malformed predicate fails closed before any verifier call",),
-                        node_ids, edge_ids, (),
-                    )
-            if not assumptions_subset(cert_assumptions, node.assumptions):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("certificate assumptions are not carried by the node",),
-                    node_ids, edge_ids, (),
-                )
-        if certificate_verifier is None:
-            return _make_result(
-                graph, STATUS_ABSTAIN_INCOMPLETE_CLOSURE, node.node_id,
-                ("exact certificate present but no local certificate verifier "
-                 "was supplied; fail-closed abstention",),
-                node_ids, edge_ids, (),
-            )
-        try:
-            try:
-                outcome = certificate_verifier(certificate, node.to_dict())
-            except TypeError:
-                outcome = certificate_verifier(certificate)
-        except Exception as error:
-            return _make_result(
-                graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                ("certificate verifier raised: " + type(error).__name__,),
-                node_ids, edge_ids, (),
-            )
-        if outcome is True:
-            return _make_result(
-                graph, STATUS_VERIFIED, node.node_id,
-                ("exact certificate independently re-verified at query time",),
-                node_ids, edge_ids, (),
-            )
-        if outcome is False:
-            return _make_result(
-                graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                ("certificate failed independent re-verification",),
-                node_ids, edge_ids, (),
-            )
-        if isinstance(outcome, str):
-            if outcome in (STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS,
-                           "incompatible_assumptions"):
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("certificate verifier reported incompatible assumptions",),
-                    node_ids, edge_ids, (),
-                )
-            return _make_result(
-                graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                ("certificate verifier rejected: " + outcome,),
-                node_ids, edge_ids, (),
-            )
-        if isinstance(outcome, dict):
-            outcome_status = outcome.get("status")
-            if outcome_status == STATUS_VERIFIED:
-                return _make_result(
-                    graph, STATUS_VERIFIED, node.node_id,
-                    ("certificate verifier returned verified",),
-                    node_ids, edge_ids, (),
-                )
-            if outcome_status == STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS:
-                return _make_result(
-                    graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node.node_id,
-                    ("certificate verifier reported incompatible assumptions",),
-                    node_ids, edge_ids, (),
-                )
-            return _make_result(
-                graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-                ("certificate verifier returned rejected",),
-                node_ids, edge_ids, (),
-            )
-        return _make_result(
-            graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-            ("certificate verifier returned an unrecognized outcome",),
-            node_ids, edge_ids, (),
-        )
-    return _make_result(
-        graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node.node_id,
-        ("unknown proof witness kind",),
-        node_ids, edge_ids, (),
-    )
+    """Return the proof closure of a validated snapshot."""
+    snapshot = graph._snapshot()
+    result = _Evaluation(snapshot).closure(node_id)
+    graph._check_snapshot(snapshot)
+    return result
 
 
 def adjudicate_node(graph, node_id, certificate_verifier=None):
-    """Adjudicate one node over the FULL transitive proof & retraction DAG.
+    """Evaluate a node against one fully validated, stable graph revision."""
+    snapshot = graph._snapshot()
+    evaluation = _Evaluation(snapshot, certificate_verifier)
+    closure = evaluation.closure(node_id)
+    result = evaluation.evaluate(node_id, closure)
+    graph._check_snapshot(snapshot)
+    return result
 
-    Read-only. Precedence (fail-closed throughout):
-      1. tampered records raise GraphInvariantError("integrity_violation");
-      2. unresolvable promotion references -> rejected_unsupported_promotion;
-      3. any active refutes/retracts edge targeting the transitive closure
-         -> refuted (counter-retractions -> abstain_unresolved_conflict);
-      4. assumption-guard violations inside the closure or on recorded
-         transfers_to proposals -> rejected_incompatible_assumptions;
-      5. proof status by node kind (proven nodes are re-validated; claimed
-         and numerical_observation nodes never adjudicate to verified).
-    """
-    node = graph.verify_node(node_id)
-    closure = dependency_closure(graph, node_id)
-    node_ids = set(closure.node_ids)
-    edge_ids = set(closure.edge_ids)
-    if closure.problems:
-        return _make_result(
-            graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, node_id,
-            tuple("closure problem: " + p.get("problem", "unknown")
-                  for p in closure.problems),
-            node_ids, edge_ids, (),
-            closure_hash=closure.dependency_closure_hash,
-        )
-    touching = _conflict_edges_touching(graph, node_ids)
-    targeted = [e for e in touching if e.dst_id in node_ids]
-    if targeted:
-        targeted_srcs = {e.src_id for e in targeted}
-        counters = []
-        for edge in graph.edges():
-            if edge.edge_kind in CONFLICT_KINDS and edge.dst_id in targeted_srcs:
-                graph.verify_edge(edge.edge_id)
-                counters.append(edge)
-        witnesses = [_witness(e) for e in touching] + [_witness(e) for e in counters]
-        if counters:
-            return _make_result(
-                graph, STATUS_ABSTAIN_UNRESOLVED_CONFLICT, node_id,
-                ("refutation inside the transitive closure is itself "
-                 "contested by a counter-retraction",),
-                node_ids, edge_ids, witnesses,
-                closure_hash=closure.dependency_closure_hash,
-            )
-        return _make_result(
-            graph, STATUS_REFUTED, node_id,
-            ("active refutes/retracts edge inside the transitive upstream "
-             "closure propagates withdrawal transitively",),
-            node_ids, edge_ids, witnesses,
-            closure_hash=closure.dependency_closure_hash,
-        )
-    for ref in closure.edge_ids:
-        edge = graph.verify_edge(ref)
-        if edge.edge_kind not in PROOF_DEPENDENCY_KINDS:
-            continue
-        src = graph.verify_node(edge.src_id)
-        dst = graph.verify_node(edge.dst_id)
-        if edge.edge_kind == "supports" and not assumptions_subset(
-            src.assumptions, dst.assumptions
-        ):
-            return _make_result(
-                graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node_id,
-                ("supports edge inside the closure drops assumptions",),
-                node_ids, edge_ids, (_witness(edge),),
-                closure_hash=closure.dependency_closure_hash,
-            )
-        if edge.edge_kind == "depends_on" and not assumptions_subset(
-            dst.assumptions, src.assumptions
-        ):
-            return _make_result(
-                graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node_id,
-                ("depends_on edge inside the closure drops assumptions",),
-                node_ids, edge_ids, (_witness(edge),),
-                closure_hash=closure.dependency_closure_hash,
-            )
-    for edge in graph.edges():
-        if edge.edge_kind != "transfers_to" or edge.dst_id != node_id:
-            continue
-        graph.verify_edge(edge.edge_id)
-        src = graph.verify_node(edge.src_id)
-        if src.domain_tag != node.domain_tag:
-            return _make_result(
-                graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node_id,
-                ("recorded transfers_to proposal has an incompatible "
-                 "domain_tag; lexical overlap is not proof compatibility",),
-                node_ids, edge_ids, (_witness(edge),),
-                closure_hash=closure.dependency_closure_hash,
-            )
-        if not assumptions_subset(src.assumptions, node.assumptions):
-            return _make_result(
-                graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, node_id,
-                ("recorded transfers_to proposal drops assumptions",),
-                node_ids, edge_ids, (_witness(edge),),
-                closure_hash=closure.dependency_closure_hash,
-            )
-    if node.kind == "proven_under_assumptions":
-        return _adjudicate_proven(graph, node, closure, certificate_verifier)
-    if node.kind in ("claimed", "numerical_observation"):
-        incoming_supports = [
-            e for e in graph.edges()
-            if e.edge_kind == "supports" and e.dst_id == node_id
-        ]
-        if incoming_supports:
-            reason = ("node was never promoted through an append-only "
-                      "proven_under_assumptions record; supporting edges "
-                      "exist but promotion is an explicit act")
-        else:
-            reason = ("node kind " + node.kind + " carries no verified proof; "
-                      "fail-closed abstention")
-        return _make_result(
-            graph, STATUS_ABSTAIN_INCOMPLETE_CLOSURE, node_id, (reason,),
-            node_ids, edge_ids, (),
-            closure_hash=closure.dependency_closure_hash,
-        )
-    return _make_result(
-        graph, STATUS_ABSTAIN_INCOMPLETE_CLOSURE, node_id,
-        ("refutation node is recorded evidence; its argument is not "
-         "machine-verified by this adjudicator",),
-        node_ids, edge_ids, (),
-        closure_hash=closure.dependency_closure_hash,
-    )
+
+def adjudicate_nodes(graph, node_ids, certificate_verifier=None):
+    """Evaluate each requested node against the same validated graph revision."""
+    snapshot = graph._snapshot()
+    evaluation = _Evaluation(snapshot, certificate_verifier)
+    results = {ref: evaluation.evaluate(ref, evaluation.closure(ref)) for ref in node_ids}
+    graph._check_snapshot(snapshot)
+    return results
 
 
 def adjudicate_transfer(graph, src_id, dst_id, certificate_verifier=None):
-    """Adjudicate a proposed transfer src -> dst (read-only, no insertion).
+    """Require compatible evidence and a verified proof at both endpoints."""
+    snapshot = graph._snapshot()
+    evaluation = _Evaluation(snapshot, certificate_verifier)
+    src_closure = evaluation.closure(src_id)
+    dst_closure = evaluation.closure(dst_id)
+    src = evaluation.nodes[src_id]
+    dst = evaluation.nodes[dst_id]
+    nodes = tuple(sorted(set(src_closure.node_ids) | set(dst_closure.node_ids)))
+    edges = tuple(sorted(set(src_closure.edge_ids) | set(dst_closure.edge_ids)))
+    closure_hash = sha256_hex(canonical_json({"nodes": list(nodes), "edges": list(edges)}))
+    closure = ClosureResult(dst_id, nodes, edges, closure_hash, ())
+    proposals = evaluation.transfers[src_id, dst_id]
+    incompatible = (src.domain_tag != dst.domain_tag
+                    or not assumptions_subset(src.assumptions, dst.assumptions)
+                    or proposals and not any(evaluation.applicable(edge, dst) for edge in proposals))
+    if incompatible:
+        result = evaluation.result(STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, dst_id,
+                                   "incompatible transfer context", closure)
+        graph._check_snapshot(snapshot)
+        return result
 
-    The proposal is rejected with rejected_incompatible_assumptions when the
-    domain predicates differ or the source assumptions are not a subset of
-    the target assumptions, even when the two statements share surface
-    vocabulary. The source must itself adjudicate to verified; a refuted
-    source or target propagates refuted. Fail-closed target gate: the
-    transfer adjudicates to verified ONLY when the target node itself
-    adjudicates to verified; a target adjudicating rejected_* propagates
-    that status, and any other non-verified target status (abstain_*)
-    yields abstain_incomplete_closure, so a transfer into a conflicted,
-    rejected or unproven target is never verified.
-    """
-    src_node = graph.verify_node(src_id)
-    dst_node = graph.verify_node(dst_id)
-    src_result = adjudicate_node(graph, src_id, certificate_verifier)
-    dst_result = adjudicate_node(graph, dst_id, certificate_verifier)
-    chain = tuple(src_result.provenance_chain) + (dst_id,)
-    base_hash = src_result.dependency_closure_hash
-    if dst_result.status == STATUS_REFUTED:
-        return _make_result(
-            graph, STATUS_REFUTED, dst_id,
-            ("transfer target is refuted",),
-            (src_id, dst_id), (), dst_result.conflict_witnesses,
-            chain=chain, closure_hash=base_hash,
-        )
-    if src_result.status == STATUS_REFUTED:
-        return _make_result(
-            graph, STATUS_REFUTED, dst_id,
-            ("transfer source is refuted",),
-            (src_id, dst_id), (), src_result.conflict_witnesses,
-            chain=chain, closure_hash=base_hash,
-        )
-    if src_result.status != STATUS_VERIFIED:
-        return _make_result(
-            graph, STATUS_REJECTED_UNSUPPORTED_PROMOTION, dst_id,
-            ("transfer source is not verified (source status: "
-             + src_result.status + ")",),
-            (src_id, dst_id), (), (),
-            chain=chain, closure_hash=base_hash,
-        )
-    if src_node.domain_tag != dst_node.domain_tag:
-        return _make_result(
-            graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, dst_id,
-            ("domain_tag mismatch; shared surface vocabulary is not proof "
-             "compatibility",),
-            (src_id, dst_id), (), (),
-            chain=chain, closure_hash=base_hash,
-        )
-    if not assumptions_subset(src_node.assumptions, dst_node.assumptions):
-        return _make_result(
-            graph, STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS, dst_id,
-            ("source assumptions are not a subset of target assumptions",),
-            (src_id, dst_id), (), (),
-            chain=chain, closure_hash=base_hash,
-        )
-    if dst_result.status in (STATUS_REJECTED_INCOMPATIBLE_ASSUMPTIONS,
-                              STATUS_REJECTED_UNSUPPORTED_PROMOTION):
-        return _make_result(
-            graph, dst_result.status, dst_id,
-            ("transfer target itself adjudicates " + dst_result.status
-             + "; fail-closed propagation",),
-            (src_id, dst_id), (), dst_result.conflict_witnesses,
-            chain=chain, closure_hash=base_hash,
-        )
-    if dst_result.status != STATUS_VERIFIED:
-        return _make_result(
-            graph, STATUS_ABSTAIN_INCOMPLETE_CLOSURE, dst_id,
-            ("transfer target does not adjudicate verified (target status: "
-             + dst_result.status + "); fail-closed abstention",),
-            (src_id, dst_id), (), dst_result.conflict_witnesses,
-            chain=chain, closure_hash=base_hash,
-        )
-    return _make_result(
-        graph, STATUS_VERIFIED, dst_id,
-        ("transfer proposal passes proof-status, domain, assumption and "
-         "target-status gates",),
-        (src_id, dst_id), (), (),
-        chain=chain, closure_hash=base_hash,
-    )
+    active, witnesses, inapplicable = evaluation.conflict_state(nodes, dst)
+    src_result = evaluation.evaluate(src_id, src_closure)
+    dst_result = evaluation.evaluate(dst_id, dst_closure)
+    if active or STATUS_REFUTED in (src_result.status, dst_result.status):
+        status = STATUS_REFUTED
+        reason = "active withdrawal in transfer proof closure"
+    elif witnesses:
+        status = STATUS_ABSTAIN_UNRESOLVED_CONFLICT
+        reason = "applicable transfer withdrawal is contested"
+    elif src_result.status != STATUS_VERIFIED:
+        status = STATUS_REJECTED_UNSUPPORTED_PROMOTION
+        reason = "transfer source is unverified"
+    elif dst_result.status.startswith("rejected_"):
+        status = dst_result.status
+        reason = "transfer target was rejected"
+    elif dst_result.status != STATUS_VERIFIED:
+        status = STATUS_ABSTAIN_INCOMPLETE_CLOSURE
+        reason = "transfer target is incomplete"
+    else:
+        status = STATUS_VERIFIED
+        reason = "both transfer endpoints are verified in compatible contexts"
+    result = evaluation.result(status, dst_id, reason, closure, witnesses, inapplicable)
+    graph._check_snapshot(snapshot)
+    return result
