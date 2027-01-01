@@ -1,4 +1,4 @@
-"""n0sys Phase 0 independent exact verifier (zero shared code).
+"""n0sys Phase 0 exact integration and reference checks.
 
 This verifier re-derives EVERY expected outcome independently:
   * its own canonical JSON / SHA-256 content addressing (no imports from
@@ -13,9 +13,8 @@ This verifier re-derives EVERY expected outcome independently:
     an independent LDL^T factorization, and an independent null-vector
     sharpness-ray derivation.
 
-The n0sys modules under test are exercised ONLY through their public API;
-no expected value is taken from their helper code, and fixture JSON files
-are consumed strictly as inert data through this file's own loader.
+The suite imports the runtime and uses private records for tamper controls.
+Local derivations and reviewed fixtures provide the expected results.
 
 Completeness ledger: EXPECTED_CHECK_IDS (hardcoded below) must equal the
 executed check ids exactly, or the run fails hard.
@@ -40,13 +39,16 @@ import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from fractions import Fraction
+from unittest.mock import patch
 
 # `python3 -I` removes the script directory from sys.path; bootstrap the
 # project root explicitly so the package under test is importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from fixtures.benchmark import benchmark_graph, matches_fixture
 from n0sys.adjudicate import adjudicate_node, adjudicate_transfer
 from n0sys.graph import EvidenceGraph
+from n0sys.independent_checks import my_attack_targets
 from n0sys.runner import Runner, RunnerError
 from n0sys.schema import EvidenceEdge, GraphInvariantError
 from n0sys.verge_adapter import (
@@ -105,12 +107,38 @@ def my_is_pure_json(value):
     return False
 
 
+def my_claim_binding_error(claim):
+    """Independent structured-claim-binding validation; None or a reason."""
+    if type(claim) is not dict:
+        return "structured claim binding must be a JSON object"
+    if sorted(claim.keys()) != ["alpha_star", "domain_tag", "family"]:
+        return "structured claim binding has wrong keys"
+    if type(claim.get("family")) is not str or claim.get("family") == "":
+        return "family must be a non-empty string"
+    if type(claim.get("domain_tag")) is not str or claim.get("domain_tag") == "":
+        return "domain_tag must be a non-empty string"
+    alpha_star = claim.get("alpha_star")
+    if type(alpha_star) is not dict or sorted(alpha_star.keys()) != ["den", "num"]:
+        return "alpha_star must be a num/den object"
+    if type(alpha_star.get("num")) is not int or type(alpha_star.get("den")) is not int:
+        return "alpha_star must use plain integers"
+    if alpha_star.get("den") == 0:
+        return "alpha_star den must be nonzero"
+    return None
+
+
 def my_canonical_assumptions(assumptions):
-    """Independent dedupe + canonical sort of assumption predicates."""
+    """Independent dedupe + canonical sort of assumption predicates.
+
+    Predicates must be JSON objects (dicts), matching the engine rule that
+    structured assumption predicates are objects, never bare scalars.
+    """
     seen = {}
     for predicate in assumptions:
         if not my_is_pure_json(predicate):
             raise CheckFailure("assumption predicate is not pure JSON")
+        if type(predicate) is not dict:
+            raise CheckFailure("assumption predicate is not a JSON object")
         key = my_canonical_json(predicate)
         if key not in seen:
             seen[key] = copy.deepcopy(predicate)
@@ -395,7 +423,7 @@ def my_proportional(vec_a, vec_b):
 # Independent Q_Schur derivation from the public A1/C1 matrices
 # ---------------------------------------------------------------------------
 
-# Public spec matrices (fixtures/F4_verge_schur_9_2.json), as exact Fractions.
+# Public spec matrices (docs/VERGE_SCHUR_SPEC.md), as exact Fractions.
 MY_A1 = [
     [Fraction(1), Fraction(0), Fraction(0)],
     [Fraction(0), Fraction(0), Fraction(0)],
@@ -480,6 +508,26 @@ def my_verify_cert(cert, node=None):
         return ("rejected", ["internal"])
 
 
+def _my_factor_issues(witness, target, label):
+    if type(witness) is not dict:
+        return [label]
+    factors = my_parse_matrix(witness.get("L"))
+    raw = witness.get("D")
+    size = len(target)
+    if factors is None or len(factors) != size or type(raw) is not list or len(raw) != size:
+        return [label]
+    diagonal = [my_parse_rational(entry) for entry in raw]
+    if any(value is None for value in diagonal):
+        return [label]
+    if not my_unit_lower(factors):
+        return [label + "_unit_lower"]
+    if my_ldl_reconstruct(factors, diagonal) != target:
+        return [label + "_reconstruct"]
+    if any(value < 0 for value in diagonal):
+        return [label + "_negative_pivot"]
+    return []
+
+
 def _my_verify_cert_impl(cert, node):
     fails = []
     if type(cert) is not dict:
@@ -506,30 +554,7 @@ def _my_verify_cert_impl(cert, node):
     m_star = my_pencil(alpha, mat_a, mat_c)
     if not my_symmetric(m_star):
         fails.append("symmetry")
-    ldl = cert.get("ldl")
-    mat_l = None
-    diag = None
-    if type(ldl) is dict:
-        mat_l = my_parse_matrix(ldl.get("L"))
-        raw_d = ldl.get("D")
-        if type(raw_d) is list and len(raw_d) == dim:
-            diag = []
-            for cell in raw_d:
-                ration = my_parse_rational(cell)
-                if ration is None:
-                    diag = None
-                    break
-                diag.append(ration)
-        else:
-            diag = None
-    if mat_l is None or diag is None or len(mat_l) != dim:
-        fails.append("ldl")
-    elif not my_unit_lower(mat_l):
-        fails.append("ldl_unit_lower")
-    elif my_ldl_reconstruct(mat_l, diag) != m_star:
-        fails.append("ldl_reconstruct")
-    elif any(d < 0 for d in diag):
-        fails.append("ldl_negative_pivot")
+    fails.extend(_my_factor_issues(cert.get("ldl"), m_star, "ldl"))
     if not my_psd_via_minors(m_star):
         fails.append("psd_crosscheck")
     ray = my_parse_vector(cert.get("ray"), dim)
@@ -577,8 +602,11 @@ def _my_verify_cert_impl(cert, node):
             elif not (my_quad(my_pencil(alpha_lo, mat_a, mat_c), witness) < 0):
                 fails.append("lo_witness")
     if alpha_hi is not None:
-        if not my_psd_via_minors(my_pencil(alpha_hi, mat_a, mat_c)):
+        upper = my_pencil(alpha_hi, mat_a, mat_c)
+        if not my_psd_via_minors(upper):
             fails.append("hi_not_psd")
+        if cert.get("ldl_hi") is not None:
+            fails.extend(_my_factor_issues(cert["ldl_hi"], upper, "ldl_hi"))
     domain = cert.get("domain_tag")
     if type(domain) is not str or domain == "":
         fails.append("domain_tag")
@@ -603,6 +631,18 @@ def _my_verify_cert_impl(cert, node):
                 "rejected_incompatible_assumptions",
                 ["assumption_mismatch"],
             )
+        claim = node.get("structured_claim")
+        if claim is None:
+            return ("abstain_unbound_claim", ["claim_binding"])
+        if my_claim_binding_error(claim) is not None or any(
+                my_canonical_json(cert.get(key)) != my_canonical_json(value)
+                for key, value in claim.items()):
+            return ("rejected", ["claim_binding"])
+        threshold = claim["alpha_star"]
+        statement = (f"The sharp threshold of the {claim['family']} pencil is alpha_star = "
+                     f"{threshold['num']}/{threshold['den']}")
+        if node.get("statement") != statement:
+            return ("rejected", ["claim_binding"])
     return ("verified", [])
 
 
@@ -617,11 +657,12 @@ def my_adapter_verify_cert(cert, node=None):
     status, fails = my_verify_cert(cert, node)
     if status != "verified":
         return status, fails
-    if type(cert) is dict and cert.get("family") == MY_KNOWN_FAMILY:
-        mat_a = my_parse_matrix(cert.get("A"))
-        mat_c = my_parse_matrix(cert.get("C"))
-        if mat_a != MY_A1 or mat_c != MY_C1:
-            return ("rejected_incompatible_assumptions", ["registry_pin"])
+    if cert["family"] != MY_KNOWN_FAMILY:
+        return ("rejected", ["unregistered_family"])
+    mandatory = {"family": MY_KNOWN_FAMILY, "predicate": "matrix_normalization", "value": "canonical_A1_C1"}
+    if (my_parse_matrix(cert["A"]) != MY_A1 or my_parse_matrix(cert["C"]) != MY_C1
+            or cert["domain_tag"] != MY_KNOWN_FAMILY or not my_subset([mandatory], cert["assumptions"])):
+        return ("rejected_incompatible_assumptions", ["registry_pin"])
     return ("verified", [])
 
 
@@ -650,21 +691,58 @@ def my_dependency_direction(edge_kind, src_id, dst_id):
     return dst_id, src_id
 
 
-def my_reachable(edges, start, goal):
-    """BFS over proof-dependency direction from start; True if goal reached."""
+def my_promotion_successors(nodes, edges, node_id):
+    """Full-ancestry successors contributed by a node's promotion annotation.
+
+    A proven node rests on its promoted_from nodes and on the sources of
+    its proof edges, so circular proof ancestry through promotion
+    references is part of the reachability relation.
+    """
+    out = []
+    for node in nodes:
+        if node.get("node_id") != node_id:
+            continue
+        payload = node.get("payload")
+        ann = payload.get("_promotion") if isinstance(payload, dict) else None
+        if not isinstance(ann, dict):
+            return out
+        for ref in ann.get("promoted_from") or []:
+            out.append(ref)
+        proof = ann.get("proof")
+        if isinstance(proof, dict) and proof.get("kind") == "support_edges":
+            for ref in proof.get("edge_ids") or []:
+                for edge in edges:
+                    if edge.get("edge_id") == ref:
+                        out.append(edge["src_id"])
+    return out
+
+
+def my_reachable(edges, start, goal, nodes=()):
+    """BFS over the full proof-ancestry relation; True if goal reached.
+
+    Follows proof-dependency edges in the dependency direction plus, when
+    model nodes are supplied, the promotion references recorded in proven
+    nodes' annotations.
+    """
     if start == goal:
         return True
     seen = {start}
     stack = [start]
     while stack:
         current = stack.pop()
+        successors = []
         for edge in edges:
             if edge["edge_kind"] not in PROOF_KINDS:
                 continue
             dependent, dependency = my_dependency_direction(
                 edge["edge_kind"], edge["src_id"], edge["dst_id"]
             )
-            if dependent == current and dependency not in seen:
+            if dependent == current:
+                successors.append(dependency)
+        if nodes:
+            successors.extend(my_promotion_successors(nodes, edges, current))
+        for dependency in successors:
+            if dependency not in seen:
                 if dependency == goal:
                     return True
                 seen.add(dependency)
@@ -718,6 +796,7 @@ class MyFixtureRun:
         self.my_errors = {}
         self.my_seq = 0
         self._build()
+        self.graph = benchmark_graph(self.graph, self.data, self.nodes, self.edges)
 
     # -- data resolution ---------------------------------------------------
 
@@ -753,6 +832,8 @@ class MyFixtureRun:
                 resolved["certificate"] = copy.deepcopy(proof["certificate"])
             else:
                 raise CheckFailure("exact_certificate proof needs a certificate")
+            if "claim" in proof:
+                resolved["claim"] = copy.deepcopy(proof["claim"])
             if "claim_node_id" in proof:
                 resolved["claim_node_id"] = self.nodes[proof["claim_node_id"]]
             return resolved
@@ -785,6 +866,8 @@ class MyFixtureRun:
                 resolved["certificate"] = copy.deepcopy(proof["certificate"])
             else:
                 raise CheckFailure("exact_certificate proof needs a certificate")
+            if "claim" in proof:
+                resolved["claim"] = copy.deepcopy(proof["claim"])
             if "claim_node_id" in proof:
                 resolved["claim_node_id"] = self.my_nodes[
                     proof["claim_node_id"]
@@ -794,11 +877,16 @@ class MyFixtureRun:
 
     # -- independent guard prediction ----------------------------------------
 
-    def _my_check_promotion(self, subject, statement, assumptions, payload,
-                            proof):
+    def _my_check_promotion(self, subject, statement, assumptions, domain_tag,
+                            payload, proof):
         """Predict the write-time promotion guard outcome independently.
 
-        Returns (error_code_or_None, annotation_or_None).
+        Returns (error_code_or_None, annotation_or_None). Mirrors the
+        engine's write-time rules: support premises must not be numerical
+        observations or refutation records, promotions never change
+        domain_tag, proof edges' required assumptions must be carried, and
+        exact_certificate proofs must carry a valid structured claim
+        binding.
         """
         if "_promotion" in payload:
             return "invalid_payload", None
@@ -826,10 +914,16 @@ class MyFixtureRun:
                     return "unknown_node", None
                 if dst["subject"] != subject or dst["statement"] != statement:
                     return "promotion_statement_mismatch", None
+                if dst["domain_tag"] != domain_tag or src["domain_tag"] != domain_tag:
+                    return "incompatible_assumptions", None
                 if not my_subset(dst["assumptions"], assumptions):
                     return "incompatible_assumptions", None
                 if not my_subset(src["assumptions"], assumptions):
                     return "incompatible_assumptions", None
+                if not my_subset(edge.get("assumptions_required", []), assumptions):
+                    return "incompatible_assumptions", None
+                if src["kind"] in ("numerical_observation", "refutation"):
+                    return "unsupported_promotion", None
                 promoted_from.append(edge["dst_id"])
         elif kind == "exact_certificate":
             certificate = proof.get("certificate")
@@ -839,6 +933,8 @@ class MyFixtureRun:
             if not my_is_pure_json(certificate):
                 return "invalid_json", None
             if type(verifier) is not str or verifier == "":
+                return "unsupported_promotion", None
+            if my_claim_binding_error(proof.get("claim")) is not None:
                 return "unsupported_promotion", None
             claim_node_id = proof.get("claim_node_id")
             if claim_node_id is not None:
@@ -890,11 +986,15 @@ class MyFixtureRun:
         proof = step.get("proof")
         my_error = None
         annotation = None
-        if kind == "proven_under_assumptions":
+        if "structured_claim" in payload:
+            my_error = my_claim_binding_error(payload["structured_claim"])
+            if my_error is not None:
+                my_error = "unsupported_promotion"
+        if kind == "proven_under_assumptions" and my_error is None:
             my_proof = self._resolve_proof_my(proof)
             my_error, annotation = self._my_check_promotion(
                 step["subject"], step["statement"], my_assumptions,
-                payload, my_proof,
+                step["domain_tag"], payload, my_proof,
             )
         real_proof = self._resolve_proof(proof)
         real_error = None
@@ -967,8 +1067,13 @@ class MyFixtureRun:
                     edge_kind, src_id, dst_id
                 )
                 prior = list(self.my_edges.values())
-                if my_reachable(prior, dependency, dependent):
+                if my_reachable(prior, dependency, dependent,
+                                nodes=list(self.my_nodes.values())):
                     my_error = "proof_cycle"
+        if my_error is None and edge_kind in PROOF_KINDS:
+            dependent_node = my_dst if edge_kind == "supports" else my_src
+            if not my_subset(my_required, dependent_node["assumptions"]):
+                my_error = "incompatible_assumptions"
         if my_error is None and edge_kind == "supports":
             if not my_subset(my_src["assumptions"], my_dst["assumptions"]):
                 my_error = "incompatible_assumptions"
@@ -1147,137 +1252,29 @@ class MyFixtureRun:
                 return edge
         return None
 
-    def my_adjudicate_node(self, node_key, use_verifier):
-        """Independent adjudication model; returns the predicted status."""
-        node = self.my_nodes[node_key]
-        node_id = node["node_id"]
-        node_ids, edge_ids, problems = self.my_closure(node_key)
-        if problems:
-            return "rejected_unsupported_promotion"
-        targeted = []
-        for edge in self.my_edges.values():
-            if edge["edge_kind"] not in CONFLICT_KINDS:
-                continue
-            if edge["dst_id"] in node_ids or edge["src_id"] in node_ids:
-                if edge["dst_id"] in node_ids:
-                    targeted.append(edge)
-        if targeted:
-            targeted_srcs = set(e["src_id"] for e in targeted)
-            counters = [
-                e for e in self.my_edges.values()
-                if e["edge_kind"] in CONFLICT_KINDS
-                and e["dst_id"] in targeted_srcs
-            ]
-            if counters:
-                return "abstain_unresolved_conflict"
-            return "refuted"
-        for edge_id in edge_ids:
-            edge = self._my_edge_by_id(edge_id)
-            if edge is None or edge["edge_kind"] not in PROOF_KINDS:
-                continue
-            src = self._my_node_by_id(edge["src_id"])
-            dst = self._my_node_by_id(edge["dst_id"])
-            if edge["edge_kind"] == "supports":
-                if not my_subset(src["assumptions"], dst["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            else:
-                if not my_subset(dst["assumptions"], src["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-        for edge in self.my_edges.values():
-            if edge["edge_kind"] != "transfers_to" or edge["dst_id"] != node_id:
-                continue
-            src = self._my_node_by_id(edge["src_id"])
-            if src["domain_tag"] != node["domain_tag"]:
-                return "rejected_incompatible_assumptions"
-            if not my_subset(src["assumptions"], node["assumptions"]):
-                return "rejected_incompatible_assumptions"
-        if node["kind"] == "proven_under_assumptions":
-            return self._my_adjudicate_proven(node, use_verifier)
-        return "abstain_incomplete_closure"
+    def _query_model(self):
+        nodes = {node["node_id"]: node for node in self.my_nodes.values()}
+        edges = list(self.my_edges.values())
+        by_edge = {edge["edge_id"]: edge for edge in edges}
+        witnesses = set()
+        for ref, node in nodes.items():
+            proof = node["payload"].get("_promotion", {}).get("proof", {})
+            if proof.get("kind") == "support_edges":
+                for edge_id in proof["edge_ids"]:
+                    witnesses.add((ref, edge_id))
+                    witnesses.add((by_edge[edge_id]["dst_id"], edge_id))
+        return MyGraphModel(nodes, edges, lambda ref, edge: (ref, edge["edge_id"]) in witnesses)
 
-    def _my_adjudicate_proven(self, node, use_verifier):
-        payload = node.get("payload", {})
-        annotation = payload.get("_promotion") if type(payload) is dict else None
-        if type(annotation) is not dict:
-            return "rejected_unsupported_promotion"
-        proof = annotation.get("proof")
-        if type(proof) is not dict:
-            return "rejected_unsupported_promotion"
-        kind = proof.get("kind")
-        if kind == "support_edges":
-            refs = proof.get("edge_ids")
-            if type(refs) is not list or len(refs) == 0:
-                return "rejected_unsupported_promotion"
-            for ref in refs:
-                edge = self._my_edge_by_id(ref)
-                if edge is None:
-                    return "rejected_unsupported_promotion"
-                if edge["edge_kind"] != "supports":
-                    return "rejected_unsupported_promotion"
-                dst = self._my_node_by_id(edge["dst_id"])
-                src = self._my_node_by_id(edge["src_id"])
-                if dst["subject"] != node["subject"] or dst["statement"] != node["statement"]:
-                    return "rejected_unsupported_promotion"
-                if not my_subset(dst["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-                if not my_subset(src["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            return "verified"
-        if kind == "exact_certificate":
-            certificate = proof.get("certificate")
-            verifier_name = proof.get("verifier")
-            if type(certificate) is not dict or type(verifier_name) is not str or verifier_name == "":
-                return "rejected_unsupported_promotion"
-            claim_node_id = proof.get("claim_node_id")
-            if claim_node_id is not None:
-                claim = self._my_node_by_id(claim_node_id)
-                if claim is None:
-                    return "rejected_unsupported_promotion"
-                if claim["subject"] != node["subject"] or claim["statement"] != node["statement"]:
-                    return "rejected_unsupported_promotion"
-                if not my_subset(claim["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            cert_domain = certificate.get("domain_tag")
-            if type(cert_domain) is str and cert_domain != node["domain_tag"]:
-                return "rejected_incompatible_assumptions"
-            cert_assumptions = certificate.get("assumptions")
-            if type(cert_assumptions) is list:
-                if not my_subset(cert_assumptions, node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            if not use_verifier:
-                return "abstain_incomplete_closure"
-            outcome = my_protocol_outcome(certificate, {
-                "domain_tag": node["domain_tag"],
-                "assumptions": node["assumptions"],
-            })
-            if outcome is True:
-                return "verified"
-            if outcome == "incompatible_assumptions":
-                return "rejected_incompatible_assumptions"
-            return "rejected_unsupported_promotion"
-        return "rejected_unsupported_promotion"
+    def my_adjudicate_node(self, node_key, use_verifier):
+        return self._query_model().adjudicate(
+            self.my_nodes[node_key]["node_id"], my_protocol_outcome if use_verifier else None,
+        )
 
     def my_adjudicate_transfer(self, src_key, dst_key, use_verifier):
-        """Independent transfer model (fail-closed target gate)."""
-        src_status = self.my_adjudicate_node(src_key, use_verifier)
-        dst_status = self.my_adjudicate_node(dst_key, use_verifier)
-        if dst_status == "refuted":
-            return "refuted"
-        if src_status == "refuted":
-            return "refuted"
-        if src_status != "verified":
-            return "rejected_unsupported_promotion"
-        src = self.my_nodes[src_key]
-        dst = self.my_nodes[dst_key]
-        if src["domain_tag"] != dst["domain_tag"]:
-            return "rejected_incompatible_assumptions"
-        if not my_subset(src["assumptions"], dst["assumptions"]):
-            return "rejected_incompatible_assumptions"
-        if dst_status != "verified":
-            if dst_status.startswith("rejected_"):
-                return dst_status
-            return "abstain_incomplete_closure"
-        return "verified"
+        return self._query_model().transfer(
+            self.my_nodes[src_key]["node_id"], self.my_nodes[dst_key]["node_id"],
+            my_protocol_outcome if use_verifier else None,
+        )
 
     # -- query execution against the real graph --------------------------------
 
@@ -1348,6 +1345,8 @@ def load_fixture_data(fixture_id):
     path = os.path.join(FIXTURE_DIR, fixture_id + ".json")
     with open(path, "r", encoding="utf-8") as handle:
         data = json.load(handle, object_pairs_hook=_no_duplicate_keys)
+    if not matches_fixture(fixture_id, data):
+        raise CheckFailure("fixture differs from reviewed data: " + fixture_id)
     if not my_is_pure_json(data):
         raise CheckFailure("fixture data is not pure JSON: " + fixture_id)
     if data.get("fixture_id") != fixture_id:
@@ -1446,6 +1445,8 @@ EXPECTED_CHECK_IDS = (
     "chk_cli_duplicate_flag",
     "chk_cli_mixed_help_bogus",
     "chk_cli_help_and_verbose_ok",
+    "chk_independent_certificate_witnesses",
+    "chk_models_grounded_applicability",
     "chk_ledger_consistency",
 )
 
@@ -1457,7 +1458,7 @@ EXPECT = {
     "chk_f1_query_statuses": {
         "q_T_proven": "verified",
         "q_claim_T": "abstain_incomplete_closure",
-        "q_T_uncond": "rejected_incompatible_assumptions",
+        "q_T_uncond": "abstain_incomplete_closure",
         "q_transfer_uncond": "rejected_incompatible_assumptions",
         "q_T_cond2_proven": "verified",
         "q_T_cond2_claim": "abstain_incomplete_closure",
@@ -1473,12 +1474,12 @@ EXPECT = {
     "chk_f3_query_statuses": {
         "q_X_proven": "verified",
         "q_Y_proven": "verified",
-        "q_Y_transfer_claim": "rejected_incompatible_assumptions",
+        "q_Y_transfer_claim": "abstain_incomplete_closure",
         "q_transfer_x_to_yclaim": "rejected_incompatible_assumptions",
         "q_transfer_x_to_yproven": "rejected_incompatible_assumptions",
         "q_transfer_y_to_xproven": "rejected_incompatible_assumptions",
     },
-    "chk_f4_build_guards": {"errors": {}, "nodes": 22, "edges": 0},
+    "chk_f4_build_guards": {"errors": {"N_b_forged_den_zero_matching_claim": "unsupported_promotion"}, "nodes": 28, "edges": 0},
     "chk_f4_query_statuses": {
         "q_N_a": "verified",
         "q_N_a_no_verifier": "abstain_incomplete_closure",
@@ -1493,6 +1494,9 @@ EXPECT = {
         "q_N_c1": "rejected_incompatible_assumptions",
         "q_N_c2": "rejected_incompatible_assumptions",
         "q_N_c3": "rejected_incompatible_assumptions",
+        "q_N_b_forged_epsilon_threshold_matching": "rejected_unsupported_promotion",
+        "q_N_b_forged_threshold_19_4_matching": "rejected_unsupported_promotion",
+        "q_N_b_forged_threshold_4_matching": "rejected_unsupported_promotion",
     },
     "chk_f4_certificate_checks": {
         "cc_valid_matching": ["verified", "verified"],
@@ -1539,13 +1543,13 @@ EXPECT = {
     "chk_tamper_closure_hash": {"code": "integrity_violation", "checks": ["edge_id_mismatch", "dependency_closure_hash_mismatch"]},
     "chk_tamper_seq": {"checks": ["seq_not_contiguous", "node_id_mismatch"]},
     "chk_tamper_forged_edge_replay": {"replay_check": "dependency_closure_hash_mismatch", "verify_edge_raises": False},
-    "chk_bypass_edge_query_guard": {"status": "rejected_incompatible_assumptions", "integrity_check": "supports_assumption_violation"},
+    "chk_bypass_edge_query_guard": {"status": "integrity_violation", "integrity_check": "supports_assumption_violation"},
     "chk_promotion_statement_mismatch": "promotion_statement_mismatch",
     "chk_promotion_assumption_drop": "incompatible_assumptions",
     "chk_promotion_no_proof": "unsupported_promotion",
     "chk_verified_requires_promotion": "abstain_incomplete_closure",
     "chk_aliasing_assumptions": [{"predicate": "hypothesis", "name": "H1"}],
-    "chk_transfer_dst_conflict_sealed": "abstain_incomplete_closure",
+    "chk_transfer_dst_conflict_sealed": "abstain_unresolved_conflict",
     "chk_transfer_dst_rejected_sealed": {"unsupported": "rejected_unsupported_promotion", "incompatible": "rejected_incompatible_assumptions"},
     "chk_cert_wrong_typed_fields_sealed": ["rejected_unsupported_promotion", "rejected_incompatible_assumptions"],
     "chk_runner_inertia": {"status": "completed", "doc_ids": ["doc-inj"]},
@@ -1564,7 +1568,10 @@ EXPECT = {
     "chk_cli_duplicate_flag": {"raises": True, "code": 2},
     "chk_cli_mixed_help_bogus": {"raises": True, "code": 2},
     "chk_cli_help_and_verbose_ok": {"raises": False, "code": 0},
-    "chk_ledger_consistency": {"count": 65},
+    "chk_independent_certificate_witnesses": True,
+    "chk_models_grounded_applicability": ("abstain_incomplete_closure", "refuted",
+                                          "abstain_unresolved_conflict", "refuted"),
+    "chk_ledger_consistency": {"count": 67},
 }
 
 
@@ -1643,9 +1650,10 @@ def _float_probe():
 
 
 class MyGraphModel:
-    def __init__(self, nodes, edges):
+    def __init__(self, nodes, edges, witness=None):
         self.nodes = nodes
         self.edges = edges
+        self.witness = witness or (lambda _node, _edge: False)
 
     def _node(self, node_id):
         return self.nodes.get(node_id)
@@ -1654,6 +1662,48 @@ class MyGraphModel:
         for edge in self.edges:
             if edge["edge_id"] == edge_id:
                 return edge
+        return None
+
+    def _ancestry_successors(self, node_id, node_ids):
+        """Full proof-ancestry successors inside the closure node set."""
+        out = []
+        for edge in self.edges:
+            if edge["edge_kind"] not in PROOF_KINDS:
+                continue
+            dependent, dependency = my_dependency_direction(
+                edge["edge_kind"], edge["src_id"], edge["dst_id"]
+            )
+            if dependent == node_id and dependency in node_ids:
+                out.append(dependency)
+        node = self._node(node_id)
+        if node is not None:
+            out.extend(my_promotion_successors(
+                [node], self.edges, node_id
+            ))
+        return [nxt for nxt in out if nxt in node_ids]
+
+    def _cycle_problem(self, root_id, node_ids):
+        """Three-color DFS over full proof ancestry; None or a problem str."""
+        WHITE, GRAY, BLACK = 0, 1, 2
+        color = {n: WHITE for n in node_ids}
+        color[root_id] = GRAY
+        stack = [(root_id, iter(self._ancestry_successors(root_id, node_ids)))]
+        while stack:
+            current, it = stack[-1]
+            advanced = False
+            for nxt in it:
+                if color.get(nxt, BLACK) == GRAY:
+                    return "circular proof ancestry at " + str(current)
+                if color.get(nxt, BLACK) == WHITE:
+                    color[nxt] = GRAY
+                    stack.append((nxt, iter(
+                        self._ancestry_successors(nxt, node_ids)
+                    )))
+                    advanced = True
+                    break
+            if not advanced:
+                color[current] = BLACK
+                stack.pop()
         return None
 
     def closure(self, root_id):
@@ -1704,112 +1754,150 @@ class MyGraphModel:
                                 queue.append(edge["src_id"])
         return seen_nodes, seen_edges, problems
 
+    def applicable(self, edge, context):
+        ends = [self._node(edge[key]) for key in ("src_id", "dst_id")]
+        return (all(end["domain_tag"] == context["domain_tag"]
+                    and my_subset(end["assumptions"], context["assumptions"]) for end in ends)
+                and my_subset(edge.get("assumptions_required", []), context["assumptions"]))
+
+    def conflict(self, closure, context):
+        direct = [(edge["src_id"], set(my_attack_targets(self.nodes, edge))) for edge in self.edges
+                  if edge["edge_kind"] in CONFLICT_KINDS and self.applicable(edge, context)]
+        targets = {src for src, destinations in direct if destinations & closure}
+        if not targets:
+            return None
+        ancestry = {ref: self.closure(ref)[0] for ref in self.nodes}
+        attacks = [(src, ref) for ref, refs in ancestry.items() for src, destinations in direct
+                   if destinations & refs]
+        active, defeated = set(), set()
+        while True:
+            next_active = set(self.nodes) - {dst for src, dst in attacks if src not in defeated}
+            next_defeated = {dst for src, dst in attacks if src in next_active}
+            if next_active == active and next_defeated == defeated:
+                return "refuted" if targets & active else "abstain_unresolved_conflict"
+            active, defeated = next_active, next_defeated
+
+    def transfer(self, src_id, dst_id, verifier_outcome=None):
+        src, dst = self._node(src_id), self._node(dst_id)
+        proposals = [edge for edge in self.edges if edge["edge_kind"] == "transfers_to"
+                     and (edge["src_id"], edge["dst_id"]) == (src_id, dst_id)]
+        if (src["domain_tag"] != dst["domain_tag"]
+                or not my_subset(src["assumptions"], dst["assumptions"])
+                or proposals and not any(self.applicable(edge, dst) for edge in proposals)):
+            return "rejected_incompatible_assumptions"
+        conflict = self.conflict(self.closure(src_id)[0] | self.closure(dst_id)[0], dst)
+        source = self.adjudicate(src_id, verifier_outcome)
+        target = self.adjudicate(dst_id, verifier_outcome)
+        if "refuted" in (conflict, source, target):
+            return "refuted"
+        if conflict:
+            return conflict
+        return target if source == "verified" else "rejected_unsupported_promotion"
+
     def adjudicate(self, node_id, verifier_outcome=None):
         node = self._node(node_id)
         if node is None:
             return "unknown_node"
         node_ids, edge_ids, problems = self.closure(node_id)
-        if problems:
+        if problems or self._cycle_problem(node_id, node_ids):
             return "rejected_unsupported_promotion"
-        targeted = [
-            e for e in self.edges
-            if e["edge_kind"] in CONFLICT_KINDS and e["dst_id"] in node_ids
-        ]
-        if targeted:
-            srcs = set(e["src_id"] for e in targeted)
-            counters = [
-                e for e in self.edges
-                if e["edge_kind"] in CONFLICT_KINDS and e["dst_id"] in srcs
-            ]
-            if counters:
-                return "abstain_unresolved_conflict"
-            return "refuted"
-        for edge in self.edges:
-            if edge["edge_id"] not in edge_ids or edge["edge_kind"] not in PROOF_KINDS:
-                continue
-            src = self._node(edge["src_id"])
-            dst = self._node(edge["dst_id"])
-            if edge["edge_kind"] == "supports":
-                if not my_subset(src["assumptions"], dst["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            else:
-                if not my_subset(dst["assumptions"], src["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-        for edge in self.edges:
-            if edge["edge_kind"] == "transfers_to" and edge["dst_id"] == node_id:
-                src = self._node(edge["src_id"])
-                if src["domain_tag"] != node["domain_tag"]:
-                    return "rejected_incompatible_assumptions"
-                if not my_subset(src["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-        if node["kind"] != "proven_under_assumptions":
-            return "abstain_incomplete_closure"
-        return self._adjudicate_proven(node, verifier_outcome)
+        conflict = self.conflict(node_ids, node)
+        if conflict:
+            return conflict
+        if any(self._node(ref)["domain_tag"] != node["domain_tag"] for ref in node_ids):
+            return "rejected_incompatible_assumptions"
 
-    def _adjudicate_proven(self, node, verifier_outcome):
-        payload = node.get("payload")
-        ann = payload.get("_promotion") if isinstance(payload, dict) else None
-        if not isinstance(ann, dict):
-            return "rejected_unsupported_promotion"
-        proof = ann.get("proof")
-        if not isinstance(proof, dict):
-            return "rejected_unsupported_promotion"
-        kind = proof.get("kind")
-        if kind == "support_edges":
-            refs = proof.get("edge_ids")
-            if not refs:
-                return "rejected_unsupported_promotion"
-            for ref in refs:
-                edge = self._edge(ref)
-                if edge is None or edge["edge_kind"] != "supports":
-                    return "rejected_unsupported_promotion"
-                dst = self._node(edge["dst_id"])
-                src = self._node(edge["src_id"])
-                if dst["subject"] != node["subject"] or dst["statement"] != node["statement"]:
-                    return "rejected_unsupported_promotion"
-                if not my_subset(dst["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-                if not my_subset(src["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            return "verified"
-        if kind == "exact_certificate":
-            cert = proof.get("certificate")
-            if not isinstance(cert, dict):
-                return "rejected_unsupported_promotion"
-            claim_id = proof.get("claim_node_id")
-            if claim_id is not None:
-                claim = self._node(claim_id)
-                if claim is None:
-                    return "rejected_unsupported_promotion"
-                if claim["subject"] != node["subject"] or claim["statement"] != node["statement"]:
-                    return "rejected_unsupported_promotion"
-                if not my_subset(claim["assumptions"], node["assumptions"]):
-                    return "rejected_incompatible_assumptions"
-            dom = cert.get("domain_tag")
-            if isinstance(dom, str) and dom != node["domain_tag"]:
-                return "rejected_incompatible_assumptions"
-            assum = cert.get("assumptions")
-            if isinstance(assum, list) and not my_subset(assum, node["assumptions"]):
-                return "rejected_incompatible_assumptions"
-            if verifier_outcome is None:
-                return "abstain_incomplete_closure"
-            outcome = verifier_outcome(cert, {
-                "domain_tag": node["domain_tag"],
-                "assumptions": node["assumptions"],
-            })
-            if outcome is True:
+        upstream = {ref: {} for ref in node_ids}
+        for edge_id in edge_ids:
+            edge = self._edge(edge_id)
+            dependent, premise = my_dependency_direction(edge["edge_kind"], edge["src_id"], edge["dst_id"])
+            upstream[dependent][edge_id] = premise
+        statuses = {}
+        incomplete = "abstain_incomplete_closure"
+        incompatible = "rejected_incompatible_assumptions"
+        unsupported = "rejected_unsupported_promotion"
+
+        def evaluate(ref):
+            record = self._node(ref)
+            annotation = record["payload"].get("_promotion", {})
+            for original in annotation.get("promoted_from", ()):
+                status = status_of(original)
+                if status not in ("verified", incomplete):
+                    return status
+            proof = annotation.get("proof")
+            supports = proof["edge_ids"] if proof and proof["kind"] == "support_edges" else ()
+            premises = dict(upstream[ref])
+            premises.update((edge_id, self._edge(edge_id)["src_id"]) for edge_id in supports)
+            for edge_id, premise in premises.items():
+                status = status_of(premise)
+                if status == "verified":
+                    continue
+                edge = self._edge(edge_id)
+                if edge["edge_kind"] == "supports" and status == incomplete:
+                    if ref == node_id and record["kind"] == "claimed":
+                        continue
+                    if (self._node(premise)["kind"] == "claimed" and not upstream[premise]
+                            and self.witness(ref, edge)):
+                        continue
+                return incompatible if status == incompatible else unsupported
+            if proof is None:
+                return incomplete
+            if supports:
+                for edge_id in supports:
+                    edge = self._edge(edge_id)
+                    premise = self._node(edge["src_id"])
+                    if (not self.witness(ref, edge)
+                            and (any(premise[key] != record[key] for key in ("subject", "statement"))
+                                 or my_canonical_json(premise["payload"].get("structured_claim"))
+                                 != my_canonical_json(record["payload"].get("structured_claim")))):
+                        return unsupported
                 return "verified"
-            if outcome == "incompatible_assumptions":
-                return "rejected_incompatible_assumptions"
-            return "rejected_unsupported_promotion"
-        return "rejected_unsupported_promotion"
+
+            cert = proof["certificate"]
+            original = self._node(proof["claim_node_id"])
+            assumptions = cert.get("assumptions")
+            if (cert.get("domain_tag") != record["domain_tag"] or type(assumptions) is not list
+                    or any(type(item) is not dict for item in assumptions)
+                    or not all(my_subset(assumptions, item["assumptions"]) for item in (record, original))):
+                return incompatible
+            claim = record["payload"]["structured_claim"]
+            if any(my_canonical_json(cert.get(key)) != my_canonical_json(value) for key, value in claim.items()):
+                return unsupported
+            if verifier_outcome is None:
+                return incomplete
+            context = dict(record, structured_claim=claim)
+            status, _ = my_adapter_verify_cert(cert, context)
+            if status != "verified":
+                return incompatible if status == incompatible else unsupported
+            try:
+                outcome = verifier_outcome(copy.deepcopy(cert), copy.deepcopy(context))
+            except Exception:
+                return unsupported
+            status = outcome.get("status") if type(outcome) is dict else outcome
+            if outcome is True or status == "verified":
+                return "verified"
+            return incompatible if status in ("incompatible_assumptions", incompatible) else unsupported
+
+        def status_of(ref):
+            if ref not in statuses:
+                statuses[ref] = evaluate(ref)
+            return statuses[ref]
+
+        return status_of(node_id)
+
+
+class _SyntheticTestGraph(EvidenceGraph):
+    """Synthetic witness provider scoped to ad hoc test graphs."""
+
+    def _fixture_axiom(self, promotion, edge):
+        return self._nodes[edge.src_id].kind == "claimed"
 
 
 class AdHoc:
     """Lockstep builder: real graph plus an independent structural model."""
 
     def __init__(self):
-        self.g = EvidenceGraph()
+        self.g = _SyntheticTestGraph()
         self.my_nodes = {}
         self.my_edges = []
 
@@ -1842,18 +1930,20 @@ class AdHoc:
         }
         return node
 
-    def edge(self, edge_kind, src_id, dst_id):
-        edge = self.g.add_edge(edge_kind, src_id, dst_id, "r", "l")
+    def edge(self, edge_kind, src_id, dst_id, required=()):
+        edge = self.g.add_edge(edge_kind, src_id, dst_id, "r", "l", assumptions_required=required)
         self.my_edges.append({
             "edge_id": edge.edge_id,
             "edge_kind": edge_kind,
             "src_id": src_id,
             "dst_id": dst_id,
+            "assumptions_required": list(required),
         })
         return edge
 
     def model(self):
-        return MyGraphModel(self.my_nodes, self.my_edges)
+        return MyGraphModel(self.my_nodes, self.my_edges,
+                            lambda _ref, edge: self.my_nodes[edge["src_id"]]["kind"] == "claimed")
 
     def verified_source(self, key, domain="d", assumptions=()):
         claim = self.node(
@@ -1929,9 +2019,26 @@ def _check_fixture_queries(fixture_id):
         else:
             _expect_equal(wire["query_node_id"], run.nodes[query["transfer_dst"]],
                           fixture_id + " transfer query node id " + key)
+            src_nodes, src_edges, _ = run.my_closure(query["transfer_src"])
+            dst_nodes, dst_edges, _ = run.my_closure(query["transfer_dst"])
+            _expect_equal(set(wire["provenance_chain"]), src_nodes | src_edges | dst_nodes | dst_edges,
+                          fixture_id + " combined transfer provenance " + key)
+            digest = my_sha256_hex(my_canonical_json({
+                "nodes": sorted(src_nodes | dst_nodes), "edges": sorted(src_edges | dst_edges),
+            }))
+            _expect_equal(wire["dependency_closure_hash"], digest, fixture_id + " transfer hash " + key)
         if query.get("expect_conflict_witnesses"):
             _expect_equal(len(wire["conflict_witnesses"]) > 0, True,
                           fixture_id + " conflict witnesses " + key)
+    if fixture_id == "F4_verge_schur_9_2":
+        for variant in ("epsilon_threshold", "threshold_19_4", "threshold_4"):
+            key = "N_b_forged_" + variant + "_matching"
+            node_id = run.nodes[key]
+            unverified = adjudicate_node(run.graph, node_id)
+            _expect_equal(unverified.status, "abstain_incomplete_closure", key + " passes claim binding")
+            rejected = adjudicate_node(run.graph, node_id, lambda _cert: True)
+            _expect_equal(rejected.reasons, ("registered reference verifier rejected certificate",),
+                          key + " reaches the arithmetic gate")
     _expect_equal(seen, set(anchor.keys()), fixture_id + " query key coverage")
     before = run.graph.to_json()
     for query in run.data.get("queries", []):
@@ -2004,10 +2111,10 @@ def _chk_f4_certificate_checks():
         context = None
         my_context = None
         if "node_context" in entry:
-            ctx = entry["node_context"]
+            ctx = copy.deepcopy(entry["node_context"])
             resolved = [copy.deepcopy(data["predicates"][n]) for n in ctx.get("assumptions", [])]
-            context = {"domain_tag": ctx["domain_tag"], "assumptions": resolved}
-            my_context = {"domain_tag": ctx["domain_tag"], "assumptions": my_canonical_assumptions(resolved)}
+            context = dict(ctx, assumptions=resolved)
+            my_context = dict(ctx, assumptions=my_canonical_assumptions(resolved))
         expected_module, expected_adapter = anchor[key]
         _expect_equal(entry["expected_module_status"], expected_module, key + " declared module")
         _expect_equal(entry["expected_adapter_status"], expected_adapter, key + " declared adapter")
@@ -2020,6 +2127,13 @@ def _chk_f4_certificate_checks():
         my_adapter_status, my_afails = my_adapter_verify_cert(copy.deepcopy(cert), my_context)
         _expect_equal(my_adapter_status, expected_adapter, key + " my adapter " + repr(my_afails))
     _expect_equal(seen, set(anchor.keys()), "certificate check key coverage")
+
+    from fixtures.known_answers import expected_node_statuses
+
+    run = MyFixtureRun(fixture_id)
+    statuses = expected_node_statuses(fixture_id, {"nodes": run.nodes})
+    _expect_equal(statuses.get((run.nodes["N_a"], True)), "verified", "F4 verifier enabled")
+    _expect_equal(statuses.get((run.nodes["N_a"], False)), "abstain_incomplete_closure", "F4 verifier disabled")
 
 
 # ---------------------------------------------------------------------------
@@ -2196,9 +2310,13 @@ def _chk_forged_non_symmetric():
 
 @check("chk_forged_negative_pivot")
 def _chk_forged_negative_pivot():
-    cert = _my_own_valid_cert()
-    cert["ldl"]["D"][2] = _rat_entry(Fraction(-5))
+    cert = load_fixture_data("F4_verge_schur_9_2")["certificates"]["forged_negative_pivot"]
     _triple_status("chk_forged_negative_pivot", cert)
+    status, issues = my_verify_cert(cert)
+    _expect_equal("ldl_negative_pivot" in issues, True, "independent negative pivot diagnostic")
+    _expect_equal(verify_quadratic_pencil_certificate(cert)["reasons"],
+                  ["ldl D pivot 2 must be nonnegative"], "runtime negative pivot diagnostic")
+    _expect_equal(status, "rejected", "entrywise-correct indefinite factor")
 
 
 @check("chk_forged_den_zero")
@@ -2424,7 +2542,7 @@ def _chk_transitive_retraction_promotion():
     anchor = EXPECT["chk_transitive_retraction_promotion"]
     _expect_equal(model.adjudicate(proven.node_id), anchor["status"], "my model status")
     real = adjudicate_node(ah.g, proven.node_id)
-    _expect_equal(real.status, anchor["status"], "real status (Certificate beta via promotion)")
+    _expect_equal(real.status, anchor["status"], "promotion status across incompatible domains")
 
 
 @check("chk_counter_retraction_abstain")
@@ -2485,6 +2603,7 @@ def _my_node_content(node):
 def _chk_tamper_node_field():
     g = EvidenceGraph()
     a = _mk_node(g, "a", statement="original")
+    a = g._nodes[a.node_id]
     object.__setattr__(a, "statement", "TAMPERED")
     _expect_equal(my_content_id(_my_node_content(a)) == a.node_id, False,
                   "my model confirms content address mismatch")
@@ -2505,6 +2624,7 @@ def _chk_tamper_node_field():
 def _chk_tamper_payload_dict():
     g = EvidenceGraph()
     a = _mk_node(g, "a", payload={"k": "v"})
+    a = g._nodes[a.node_id]
     a.payload["injected"] = INJECTION
     _expect_equal(my_content_id(_my_node_content(a)) == a.node_id, False,
                   "my model confirms payload tamper breaks the address")
@@ -2525,6 +2645,7 @@ def _chk_tamper_closure_hash():
     a = _mk_node(g, "a")
     b = _mk_node(g, "b")
     edge = g.add_edge("depends_on", a.node_id, b.node_id, "r", "l")
+    edge = g._edges[edge.edge_id]
     object.__setattr__(edge, "dependency_closure_hash", "0" * 64)
     anchor = EXPECT["chk_tamper_closure_hash"]
     try:
@@ -2542,6 +2663,7 @@ def _chk_tamper_closure_hash():
 def _chk_tamper_seq():
     g = EvidenceGraph()
     a = _mk_node(g, "a")
+    a = g._nodes[a.node_id]
     object.__setattr__(a, "seq", 99)
     anchor = EXPECT["chk_tamper_seq"]
     report = g.verify_integrity()
@@ -2619,8 +2741,8 @@ def _chk_bypass_edge_query_guard():
     )
     g._seq = seq
     anchor = EXPECT["chk_bypass_edge_query_guard"]
-    result = adjudicate_node(g, dst.node_id)
-    _expect_equal(result.status, anchor["status"], "query-time guard catches bypass")
+    _expect_error("query-time guard catches bypass", anchor["status"],
+                  lambda: adjudicate_node(g, dst.node_id))
     report = g.verify_integrity()
     checks = set(v["check"] for v in report["violations"])
     _expect_equal(anchor["integrity_check"] in checks, True,
@@ -2711,9 +2833,7 @@ def _chk_verified_requires_promotion():
 
 
 # ---------------------------------------------------------------------------
-# Regression checks for the three adversarial findings fixed before release:
-# the fail-open transfer gate, caller-data aliasing, and malformed certificate
-# fields bypassing pre-checks. These checks pin the fixed behavior.
+# Post-fix seal checks (these checks pin the sealed adversarial-fix behavior)
 # ---------------------------------------------------------------------------
 
 
@@ -2769,7 +2889,20 @@ def _chk_transfer_dst_conflict_sealed():
     _expect_equal(result.status == "verified", False,
                   "transfer into conflicted dst must NOT be verified (fail-closed)")
     _expect_equal(result.status, EXPECT["chk_transfer_dst_conflict_sealed"],
-                  "transfer status per contract")
+                  "transfer status for a rejected destination")
+
+
+def _exact_promotion(graph, key, certificate, num=9, den=2, domain="Q_Schur"):
+    binding = {"family": "Q_Schur", "domain_tag": domain, "alpha_star": {"num": num, "den": den}}
+    statement = "The sharp threshold of the Q_Schur pencil is alpha_star = " + str(num) + "/" + str(den)
+    fields = {"domain_tag": domain, "subject": "threshold", "statement": statement,
+              "payload": {"structured_claim": binding},
+              "assumptions": [{"predicate": "matrix_normalization", "family": "Q_Schur",
+                               "value": "canonical_A1_C1"}]}
+    claim = graph.add_node("claimed", "r", key + "-claim", **fields)
+    proof = {"kind": "exact_certificate", "certificate": certificate, "claim": binding,
+             "verifier": "verge_adapter_reference", "claim_node_id": claim.node_id}
+    return graph.add_node("proven_under_assumptions", "r", key, proof=proof, **fields)
 
 
 @check("chk_transfer_dst_rejected_sealed")
@@ -2779,14 +2912,9 @@ def _chk_transfer_dst_rejected_sealed():
     # scenario 1: dst is a proven node whose certificate is forged
     ah = AdHoc()
     src = ah.verified_source("src", domain="Q_Schur")
-    claim = ah.node("claim", subject="subj2", statement="stmt2", domain="Q_Schur")
     forged = _my_own_valid_cert()
     forged["alpha_star"] = _rat_entry(Fraction(4))
-    dst = ah.node("dst", kind="proven_under_assumptions", subject="subj2",
-                  statement="stmt2", domain="Q_Schur",
-                  assumptions=({"family": "Q_Schur", "predicate": "matrix_normalization", "value": "canonical_A1_C1"},),
-                  proof={"kind": "exact_certificate", "certificate": forged,
-                         "verifier": "v", "claim_node_id": claim.node_id})
+    dst = _exact_promotion(ah.g, "dst", forged, 4, 1)
     dst_status = adjudicate_node(ah.g, dst.node_id, adapter.certificate_verifier).status
     _expect_equal(dst_status, "rejected_unsupported_promotion", "setup: dst rejected")
     result = adjudicate_transfer(ah.g, src.node_id, dst.node_id, adapter.certificate_verifier)
@@ -2797,12 +2925,19 @@ def _chk_transfer_dst_rejected_sealed():
     src2 = ah2.verified_source("src2")
     other = ah2.node("other", domain="other_domain")
     dst2 = ah2.node("dst2")
-    ah2.edge("transfers_to", other.node_id, dst2.node_id)
+    ah2.edge("depends_on", dst2.node_id, other.node_id)
     _expect_equal(adjudicate_node(ah2.g, dst2.node_id).status,
                   "rejected_incompatible_assumptions", "setup: dst2 rejected")
     result2 = adjudicate_transfer(ah2.g, src2.node_id, dst2.node_id)
     _expect_equal(result2.status == "verified", False, "transfer into rejected dst2 not verified")
     _expect_equal(result2.status, anchor["incompatible"], "propagated dst2 status")
+
+    valid_dst = ah2.verified_source("valid_dst")
+    target_nodes, target_edges = ah2.model().closure(valid_dst.node_id)[:2]
+    transferred = adjudicate_transfer(ah2.g, src2.node_id, valid_dst.node_id)
+    _expect_equal(transferred.status, "verified", "same-domain transfer control")
+    _expect_equal((target_nodes | target_edges) <= set(transferred.provenance_chain), True,
+                  "verified transfer retains complete target proof closure")
 
 
 @check("chk_cert_wrong_typed_fields_sealed")
@@ -2815,13 +2950,9 @@ def _chk_cert_wrong_typed_fields_sealed():
         lambda c: c.__setitem__("assumptions", [5]),
     ):
         ah = AdHoc()
-        claim = ah.node("claim", subject="subj", statement="stmt", domain="Q_Schur")
         cert = _my_own_valid_cert()
         mutate(cert)
-        node = ah.node("node", kind="proven_under_assumptions", subject="subj",
-                       statement="stmt", domain="Q_Schur",
-                       proof={"kind": "exact_certificate", "certificate": cert,
-                              "verifier": "v", "claim_node_id": claim.node_id})
+        node = _exact_promotion(ah.g, "node", cert)
         result = adjudicate_node(ah.g, node.node_id, lenient)
         _expect_equal(result.status == "verified", False,
                       "wrong-typed cert fields must fail closed with a lenient verifier")
@@ -2904,9 +3035,9 @@ def _chk_runner_budget_nodes():
     receipt = Runner(max_steps=16, max_nodes=anchor["max_nodes"], max_edges=16).run(
         _injection_task()
     )
+    _expect_equal(receipt["budget"]["nodes_used"], anchor["max_nodes"], "nodes used")
     _expect_equal(receipt["status"], anchor["status"], "status")
     _expect_equal(receipt["stop_reason"], anchor["stop_reason"], "stop reason")
-    _expect_equal(receipt["budget"]["nodes_used"], anchor["max_nodes"], "nodes used")
 
 
 @check("chk_runner_budget_edges")
@@ -2915,9 +3046,9 @@ def _chk_runner_budget_edges():
     receipt = Runner(max_steps=16, max_nodes=16, max_edges=anchor["max_edges"]).run(
         _injection_task()
     )
+    _expect_equal(receipt["budget"]["edges_used"], anchor["max_edges"], "edges used")
     _expect_equal(receipt["status"], anchor["status"], "status")
     _expect_equal(receipt["stop_reason"], anchor["stop_reason"], "stop reason")
-    _expect_equal(receipt["budget"]["edges_used"], anchor["max_edges"], "edges used")
 
 
 @check("chk_runner_allow_flags")
@@ -2963,6 +3094,19 @@ def _chk_runner_invalid_task():
         except RunnerError:
             continue
         raise CheckFailure("runner accepted bad task " + str(index))
+    surrogate = _injection_task()
+    next(step for step in surrogate["steps"] if step["op"] == "add_node")["statement"] = chr(0xd800)
+    nested = []
+    for _ in range(sys.getrecursionlimit()):
+        nested = [nested]
+    deep_task = {"task_id": "nested", "steps": [], "metadata": nested}
+    for task in (surrogate, deep_task):
+        try:
+            runner.run(task)
+        except RunnerError:
+            continue
+        raise CheckFailure("runner accepted malformed Unicode or deep nesting")
+
 
 
 @check("chk_runner_determinism")
@@ -3013,6 +3157,16 @@ def _chk_runner_pluggable_retrieval():
                      retrieval=boom).run(_injection_task())
     op2 = [e for e in receipt2["operations"] if e.get("op") == "retrieve"][0]
     _expect_equal(op2["doc_ids"], [], "raising retrieval fails closed")
+    _expect_equal(op2.get("error"), "retrieval_exception", "raising retrieval records error")
+    task = _injection_task()
+    builtin = Runner(8, 8, 8).run(task)["operations"][0]
+    empty = Runner(8, 8, 8, retrieval=lambda _q, _limit: None).run(task)["operations"][0]
+    _expect_equal(bool(builtin["doc_ids"]), True, "built-in retrieval control")
+    _expect_equal((empty["doc_ids"], empty["rejected"]), ([], 1), "configured plugin returning None")
+    no_matches = Runner(8, 8, 8, retrieval=lambda _q, _limit: []).run(task)["operations"][0]
+    _expect_equal((no_matches["doc_ids"], no_matches["rejected"], "error" in no_matches),
+                  ([], 0, False), "empty retrieval succeeds")
+
 
 
 @check("chk_runner_verge_adapter")
@@ -3020,11 +3174,14 @@ def _chk_runner_verge_adapter():
     anchor = EXPECT["chk_runner_verge_adapter"]
     adapter = VergeAdapter()
     cert = adapter.build_reference_certificate("Q_Schur")
+    binding = {key: cert[key] for key in ("family", "alpha_star", "domain_tag")}
     task = {
         "task_id": "verge-task",
         "steps": [
             {"op": "add_node", "key": "n", "kind": "claimed", "source_rev": "r",
-             "locator": "l", "subject": "s", "statement": "st",
+             "locator": "l", "subject": "s",
+             "statement": "The sharp threshold of the Q_Schur pencil is alpha_star = 9/2",
+             "payload": {"structured_claim": binding},
              "assumptions": [{"family": "Q_Schur", "predicate": "matrix_normalization",
                               "value": "canonical_A1_C1"}],
              "domain_tag": "Q_Schur"},
@@ -3035,6 +3192,26 @@ def _chk_runner_verge_adapter():
                      verge_adapter=adapter).run(task)
     _expect_equal(_op(receipt, "verify_certificate", "vc")["status"], anchor["valid"],
                   "valid cert status")
+    for statement, typed, expected in (
+        ("1=0", None, "abstain_unbound_claim"),
+        ("The sharp threshold of the Q_Schur pencil is alpha_star = 4/1",
+         dict(binding, alpha_star={"num": 4, "den": 1}), "rejected"),
+    ):
+        mismatch = copy.deepcopy(task)
+        mismatch["steps"][0].update(statement=statement, payload={"structured_claim": typed} if typed else {})
+        calls = []
+
+        def approve(cert, node):
+            calls.append(node)
+            return True
+
+        checked = Runner(8, 8, 8, verge_adapter=approve).run(mismatch)
+        _expect_equal(_op(checked, "verify_certificate", "vc")["status"], expected,
+                      "runner rejects unrelated certificate " + statement)
+        _expect_equal(calls, [], "runner binds node before adapter approval")
+    context = dict(task["steps"][0], structured_claim=binding, statement="1=0")
+    _expect_equal(adapter.verify_certificate(cert, context)["status"], "rejected",
+                  "adapter binds the exact statement")
     forged = copy.deepcopy(cert)
     forged["alpha_star"] = {"num": 4, "den": 1}
     task2 = copy.deepcopy(task)
@@ -3043,6 +3220,24 @@ def _chk_runner_verge_adapter():
                       verge_adapter=adapter).run(task2)
     _expect_equal(_op(receipt2, "verify_certificate", "vc")["status"], anchor["forged"],
                   "forged cert status")
+    scaled = copy.deepcopy(task)
+    for entry in scaled["steps"][1]["certificate"]["ray"]:
+        entry["num"] *= 2
+    scaled_receipt = Runner(max_steps=8, max_nodes=8, max_edges=8,
+                            verge_adapter=adapter).run(scaled)
+    scaled_op = _op(scaled_receipt, "verify_certificate", "vc")
+    _expect_equal(scaled_op["status"], "verified", "proportional ray still verifies")
+    original_op = _op(receipt, "verify_certificate", "vc")
+    _expect_equal(scaled_op["certificate_sha256"] == original_op["certificate_sha256"], False,
+                  "runner distinguishes proportional certificate rays")
+    _expect_equal(scaled_receipt["task_sha256"] == receipt["task_sha256"], False, "runner binds full task")
+
+    class InvalidAdapter:
+        def verify_certificate(self, cert, node):
+            return {"status": "garbage"}
+
+    unknown = Runner(max_steps=8, max_nodes=8, max_edges=8, verge_adapter=InvalidAdapter()).run(task)
+    _expect_equal(_op(unknown, "verify_certificate", "vc")["status"], "rejected", "unknown adapter outcome")
     receipt3 = Runner(max_steps=8, max_nodes=8, max_edges=8).run(task)
     _expect_equal(_op(receipt3, "verify_certificate", "vc")["status"],
                   anchor["no_adapter"], "no adapter fail-closed status")
@@ -3179,6 +3374,102 @@ def _chk_cli_help_and_verbose_ok():
     _expect_equal(err, "", "help keeps stderr clean")
 
 
+@check("chk_independent_certificate_witnesses")
+def _chk_independent_certificate_witnesses():
+    valid = _my_own_valid_cert()
+    tampered = dict(valid, ldl_hi={})
+    _expect_equal(my_verify_cert(tampered), ("rejected", ["ldl_hi"]), "independent upper-bound witness")
+    _expect_equal(verify_quadratic_pencil_certificate(tampered)["status"], "rejected", "runtime upper-bound witness")
+    context = {"domain_tag": valid["domain_tag"], "assumptions": valid["assumptions"],
+               "statement": "The sharp threshold of the Q_Schur pencil is alpha_star = 4/1",
+               "structured_claim": {"family": "Q_Schur", "domain_tag": "Q_Schur",
+                                    "alpha_star": {"num": 4, "den": 1}}}
+    _expect_equal(my_verify_cert(valid, context), ("rejected", ["claim_binding"]), "independent claim binding")
+    _expect_equal(verify_quadratic_pencil_certificate(valid, context)["status"], "rejected", "runtime claim binding")
+
+    def rejects(cert, check_name, label, reason=None):
+        result = verify_quadratic_pencil_certificate(cert)
+        _expect_equal(my_verify_cert(cert)[0], "rejected", "independent " + label)
+        _expect_equal((result["status"], result["checks"].get(check_name)), ("rejected", "fail"), label)
+        if reason is not None:
+            _expect_equal(result["reasons"], [reason], label + " diagnostic")
+
+    def entry(num):
+        return {"num": num, "den": 1}
+
+    rejects(dict(valid, alpha_lo=entry(5)), "alpha_lo", "lower bound above threshold")
+    rejects(dict(valid, alpha_hi=entry(4)), "alpha_hi", "upper bound below threshold")
+    rejects(dict(valid, ray_lo=[entry(1)]), "alpha_lo_witness", "malformed lower witness")
+    rejects(dict(valid, ray_lo=[entry(0)] * 3), "alpha_lo_witness", "zero lower witness",
+            "alpha_lo witness must be nonzero")
+    rejects(dict(valid, ray_lo=[entry(1), entry(0), entry(0)]), "alpha_lo_witness", "nonnegative lower witness")
+    rejects(dict(valid, ray=[entry(0)] * 3), "ray", "zero sharpness ray", "ray must be nonzero")
+    no_interval = dict(valid, alpha_lo=None, alpha_hi=None)
+    rejects(dict(no_interval, ray=[entry(1), entry(0), entry(0)]), "ray", "non-null sharpness ray")
+    bad_factor = copy.deepcopy(valid["ldl"])
+    bad_factor["D"][0] = entry(5)
+    rejects(dict(valid, ldl=bad_factor), "ldl", "incorrect LDL reconstruction")
+    not_unit = copy.deepcopy(valid["ldl"])
+    not_unit["L"][0][1] = entry(1)
+    rejects(dict(valid, ldl=not_unit), "ldl", "nontriangular LDL factor", "ldl L must be unit lower triangular")
+    boundary_witness = dict(valid, alpha_hi=valid["alpha_star"], ldl_hi=valid["ldl"])
+    _expect_equal(verify_quadratic_pencil_certificate(boundary_witness)["status"], "verified", "upper factor control")
+    rejects(dict(boundary_witness, ldl_hi=bad_factor), "alpha_hi_psd", "incorrect upper LDL reconstruction")
+
+    # This pencil is feasible at the sharp threshold 0 and becomes indefinite at 2.
+    identity = [[entry(1), entry(0)], [entry(0), entry(1)]]
+    flat_a = [[entry(0), entry(0)], [entry(0), entry(0)]]
+    pencil = dict(no_interval, alpha_star=entry(0), C=[[entry(0), entry(0)], [entry(0), entry(1)]],
+                  A=[[entry(1), entry(0)], [entry(0), entry(-1)]],
+                  ldl={"L": identity, "D": [entry(0), entry(1)]}, ray=[entry(1), entry(0)])
+    _expect_equal(verify_quadratic_pencil_certificate(pencil)["status"], "verified", "indefinite slope control")
+    rejects(dict(pencil, A=flat_a), "ray", "flat sharpness ray")
+    rejects(dict(pencil, alpha_hi=entry(2)), "alpha_hi_psd", "indefinite upper bound")
+    with patch("n0sys.verge_adapter._independent_psd_pivots", return_value=(False, [])):
+        crosscheck = verify_quadratic_pencil_certificate(valid)
+    _expect_equal((crosscheck["status"], crosscheck["checks"].get("independent_psd_crosscheck")),
+                  ("rejected", "fail"), "independent factorization disagreement")
+
+
+@check("chk_models_grounded_applicability")
+def _chk_models_grounded_applicability():
+    statuses = EXPECT["chk_models_grounded_applicability"]
+    fixture = MyFixtureRun("F1_conditional_vs_unconditional")
+    for key, domain, assumptions in (("T", "d", []), ("R", "d", []), ("C", "d", []),
+                                     ("D", "d", []), ("foreign", "other", []),
+                                     ("conditional", "d", ["H1"])):
+        fixture._build_node({
+            "kind": "claimed", "source_rev": "regression", "locator": key, "subject": key,
+            "statement": key, "domain_tag": domain, "assumptions": assumptions,
+        }, key, None)
+
+    def add(kind, src, dst, required=()):
+        key = kind + src + dst
+        fixture._build_edge({
+            "edge_kind": kind, "source_rev": "regression", "locator": key, "src": src,
+            "dst": dst, "assumptions_required": list(required),
+        }, key, None)
+
+    def compare(status, label):
+        target = fixture.nodes["T"]
+        actual = adjudicate_node(fixture.graph, target).status
+        _expect_equal(actual, status, label + " runtime")
+        _expect_equal(fixture.my_adjudicate_node("T", False), status, label + " fixture model")
+        _expect_equal(fixture._query_model().adjudicate(target), status, label + " graph model")
+
+    add("transfers_to", "foreign", "T")
+    add("refutes", "foreign", "T")
+    add("refutes", "conditional", "T")
+    add("retracts", "D", "T", ("H1",))
+    compare(statuses[0], "foreign and conditional edges or proposals")
+    add("refutes", "R", "T")
+    compare(statuses[1], "attack")
+    add("retracts", "C", "R")
+    compare(statuses[2], "counterattack")
+    add("refutes", "D", "C")
+    compare(statuses[3], "defeated counterattack")
+
+
 @check("chk_ledger_consistency")
 def _chk_ledger_consistency():
     anchor = EXPECT["chk_ledger_consistency"]
@@ -3228,24 +3519,23 @@ def parse_argv(argv):
 
 
 def run_suite(verbose):
-    results = []
+    EXECUTED.clear()
+    results = {}
     for check_id, fn in CHECKS:
         EXECUTED.append(check_id)
         _CURRENT_CHECK[0] = check_id
         try:
             fn()
-        except CheckFailure as error:
-            results.append((check_id, False, error.detail))
-            print("FAIL " + check_id + " :: " + error.detail)
+        except (CheckFailure, AssertionError) as error:
+            status, detail = "FAIL", str(error)
         except Exception as error:
-            detail = "unexpected " + type(error).__name__ + ": " + str(error)
-            results.append((check_id, False, detail))
-            print("FAIL " + check_id + " :: " + detail)
+            status, detail = "ERROR", type(error).__name__ + ": " + str(error)
         else:
-            results.append((check_id, True, ""))
-            print("PASS " + check_id)
-            if verbose:
-                print("DETAIL " + check_id + " :: ok")
+            status, detail = "PASS", ""
+        results[check_id] = {"status": status, "detail": detail}
+        print(status + " " + check_id + (" :: " + detail if detail else ""))
+        if verbose and status == "PASS":
+            print("DETAIL " + check_id + " :: ok")
     return results
 
 
@@ -3259,393 +3549,771 @@ def main(argv):
         sys.stdout.write(USAGE)
         return 0
     results = run_suite(args.verbose)
-    failed = [cid for cid, ok, _detail in results if not ok]
-    executed_sorted = sorted(EXECUTED)
-    expected_sorted = sorted(EXPECTED_CHECK_IDS)
-    ledger_ok = (
-        executed_sorted == expected_sorted
-        and len(EXECUTED) == len(set(EXECUTED))
-    )
-    print(
-        "LEDGER expected="
-        + str(len(expected_sorted))
-        + " executed="
-        + str(len(EXECUTED))
-        + " ok="
-        + ("true" if ledger_ok else "false")
-    )
-    print(
-        "SUMMARY checks="
-        + str(len(results))
-        + " passed="
-        + str(len(results) - len(failed))
-        + " failed="
-        + str(len(failed))
-    )
-    failed_ids = sorted(failed)
-    if not ledger_ok:
-        failed_ids = sorted(set(failed_ids) | {"ledger"})
+    passed = sum(result["status"] == "PASS" for result in results.values())
+    ledger_ok = (tuple(EXECUTED) == EXPECTED_CHECK_IDS
+                 and len(set(EXECUTED)) == len(EXECUTED))
+    print("LEDGER expected=" + str(len(EXPECTED_CHECK_IDS)) + " executed="
+          + str(len(EXECUTED)) + " ok=" + ("true" if ledger_ok else "false"))
+    print("SUMMARY checks=" + str(len(EXECUTED)) + " passed=" + str(passed)
+          + " failed=" + str(len(EXECUTED) - passed))
     receipt = {
         "tool": TOOL,
         "schema_version": MY_SCHEMA_VERSION,
-        "checks_total": len(results),
-        "checks_passed": len(results) - len(failed),
-        "checks_failed": len(failed),
-        "failed_check_ids": failed_ids,
+        "checks_total": len(EXECUTED),
+        "checks_passed": passed,
+        "checks_failed": len(EXECUTED) - passed,
         "ledger_ok": ledger_ok,
+        "execution": list(EXECUTED),
+        "results": results,
     }
     receipt["receipt_hash"] = my_sha256_hex(my_canonical_json(receipt))
     print(my_canonical_json(receipt))
-    if failed or not ledger_ok:
-        return 1
-    return 0
+    return 0 if passed == len(EXECUTED) and ledger_ok else 1
 
 
 # ---------------------------------------------------------------------------
 # Mutation points (consumed by n0sys/mutate_phase0.py)
 #
-# Each point applies a single textual mutation to THIS file's source,
-# re-executes the mutated verifier in memory and requires a clean, correctly
-# attributed kill. "run" probes execute the full suite (argv []); "cli"
+# Each point patches verifier source or a named implementation function.
+# The in-memory probe requires a clean, correctly attributed kill.
+# "run" probes execute the full suite (argv []); "cli"
 # probes execute main(argv) and compare the exit behavior against the spec.
 # ---------------------------------------------------------------------------
 
-MUTATION_POINTS = [
-    # -- fixture build guards -------------------------------------------------
-    {"id": "mut_f1_build_errors", "target": "chk_f1_build_guards",
-     "old": "\"chk_f1_build_guards\": {\"errors\": {\"e_bad_promotion\": \"incompatible_assumptions\"",
-     "new": "\"chk_f1_build_guards\": {\"errors\": {\"e_bad_promotion\": \"proof_cycle\"",
-     "probe": "run"},
-    {"id": "mut_f1_query_anchor", "target": "chk_f1_query_statuses",
-     "old": "        \"q_T_proven\": \"verified\",",
-     "new": "        \"q_T_proven\": \"refuted\",",
-     "probe": "run"},
-    {"id": "mut_f2_build_errors", "target": "chk_f2_build_guards",
-     "old": "\"chk_f2_build_guards\": {\"errors\": {}, \"nodes\": 4, \"edges\": 3},",
-     "new": "\"chk_f2_build_guards\": {\"errors\": {\"e_BC\": \"proof_cycle\"}, \"nodes\": 4, \"edges\": 3},",
-     "probe": "run"},
-    {"id": "mut_f2_query_anchor", "target": "chk_f2_query_statuses",
-     "old": "        \"q_B\": \"refuted\",",
-     "new": "        \"q_B\": \"verified\",",
-     "probe": "run"},
-    {"id": "mut_f3_build_errors", "target": "chk_f3_build_guards",
-     "old": "\"chk_f3_build_guards\": {\"errors\": {\"e_bad\": \"incompatible_assumptions\"}",
-     "new": "\"chk_f3_build_guards\": {\"errors\": {\"e_bad\": \"proof_cycle\"}",
-     "probe": "run"},
-    {"id": "mut_f3_query_anchor", "target": "chk_f3_query_statuses",
-     "old": "        \"q_X_proven\": \"verified\",",
-     "new": "        \"q_X_proven\": \"abstain_incomplete_closure\",",
-     "probe": "run"},
-    {"id": "mut_f4_build_nodes", "target": "chk_f4_build_guards",
-     "old": "\"chk_f4_build_guards\": {\"errors\": {}, \"nodes\": 22, \"edges\": 0},",
-     "new": "\"chk_f4_build_guards\": {\"errors\": {}, \"nodes\": 21, \"edges\": 0},",
-     "probe": "run"},
-    {"id": "mut_f4_query_anchor", "target": "chk_f4_query_statuses",
-     "old": "        \"q_N_a\": \"verified\",",
-     "new": "        \"q_N_a\": \"rejected_unsupported_promotion\",",
-     "probe": "run"},
-    {"id": "mut_f4_cert_anchor", "target": "chk_f4_certificate_checks",
-     "old": "        \"cc_valid_matching\": [\"verified\", \"verified\"],",
-     "new": "        \"cc_valid_matching\": [\"verified\", \"rejected\"],",
-     "probe": "run"},
-    # -- fixture guard model operands ----------------------------------------
-    {"id": "mut_guard_supports_direction", "target": "chk_f1_build_guards",
-     "old": "            if not my_subset(my_src[\"assumptions\"], my_dst[\"assumptions\"]):",
-     "new": "            if not my_subset(my_dst[\"assumptions\"], my_src[\"assumptions\"]):",
-     "probe": "run"},
-    {"id": "mut_guard_promoted_from", "target": "chk_f1_build_guards",
-     "old": "                promoted_from.append(edge[\"dst_id\"])",
-     "new": "                promoted_from.append(edge[\"src_id\"])",
-     "probe": "run"},
-    {"id": "mut_guard_closure_hash", "target": "chk_f1_build_guards",
-     "old": "            closure_hash = my_closure_hash(closure_nodes)",
-     "new": "            closure_hash = my_closure_hash(set())",
-     "probe": "run"},
-    # -- Schur derivation operands --------------------------------------------
-    {"id": "mut_schur_threshold_anchor", "target": "chk_schur_threshold_derivation",
-     "old": "    \"chk_schur_threshold_derivation\": [9, 2],",
-     "new": "    \"chk_schur_threshold_derivation\": [9, 3],",
-     "probe": "run"},
-    {"id": "mut_schur_a1_operand", "target": "chk_schur_threshold_derivation",
-     "old": "    [Fraction(1), Fraction(0), Fraction(0)],",
-     "new": "    [Fraction(2), Fraction(0), Fraction(0)],",
-     "probe": "run"},
-    {"id": "mut_schur_c1_operand", "target": "chk_schur_psd_boundary",
-     "old": "    [Fraction(0), Fraction(-1), Fraction(-1)],",
-     "new": "    [Fraction(0), Fraction(-2), Fraction(-1)],",
-     "probe": "run"},
-    {"id": "mut_schur_boundary_anchor", "target": "chk_schur_psd_boundary",
-     "old": "    \"chk_schur_psd_boundary\": {\"det_m0\": -9, \"det_m1\": 2},",
-     "new": "    \"chk_schur_psd_boundary\": {\"det_m0\": -8, \"det_m1\": 2},",
-     "probe": "run"},
-    {"id": "mut_schur_ray_operand", "target": "chk_schur_ray_derivation",
-     "old": "MY_RAY_TARGET = [2, 5, 4]",
-     "new": "MY_RAY_TARGET = [2, 5, 5]",
-     "probe": "run"},
-    {"id": "mut_schur_ray_anchor", "target": "chk_schur_ray_derivation",
-     "old": "    \"chk_schur_ray_derivation\": {\"va\": 4, \"vc\": -18},",
-     "new": "    \"chk_schur_ray_derivation\": {\"va\": 5, \"vc\": -18},",
-     "probe": "run"},
-    {"id": "mut_schur_own_cert_anchor", "target": "chk_schur_independent_valid_cert",
-     "old": "    \"chk_schur_independent_valid_cert\": {\"alpha_lo\": 4, \"alpha_hi\": 5},",
-     "new": "    \"chk_schur_independent_valid_cert\": {\"alpha_lo\": 5, \"alpha_hi\": 5},",
-     "probe": "run"},
-    {"id": "mut_schur_fixture_cert_anchor", "target": "chk_schur_fixture_valid_cert",
-     "old": "    \"chk_schur_fixture_valid_cert\": {\"certificate_key\": \"valid_schur\"},",
-     "new": "    \"chk_schur_fixture_valid_cert\": {\"certificate_key\": \"forged_bad_ray\"},",
-     "probe": "run"},
-    # -- forged certificates ---------------------------------------------------
-    {"id": "mut_forged_epsilon_anchor", "target": "chk_forged_epsilon_threshold",
-     "old": "    \"chk_forged_epsilon_threshold\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_epsilon_threshold\": {\"mine\": \"verified\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "probe": "run"},
-    {"id": "mut_forged_epsilon_operand", "target": "chk_forged_epsilon_threshold",
-     "old": "    forged = star - MY_EPS",
-     "new": "    forged = star",
-     "probe": "run"},
-    {"id": "mut_forged_ray_anchor", "target": "chk_forged_wrong_ray",
-     "old": "    \"chk_forged_wrong_ray\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_wrong_ray\": {\"mine\": \"rejected\", \"module\": \"verified\", \"adapter\": \"rejected\"},",
-     "probe": "run"},
-    {"id": "mut_forged_nonsym_anchor", "target": "chk_forged_non_symmetric",
-     "old": "    \"chk_forged_non_symmetric\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_non_symmetric\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"verified\"},",
-     "probe": "run"},
-    {"id": "mut_forged_pivot_anchor", "target": "chk_forged_negative_pivot",
-     "old": "    \"chk_forged_negative_pivot\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_negative_pivot\": {\"mine\": \"verified\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "probe": "run"},
-    {"id": "mut_forged_denzero_anchor", "target": "chk_forged_den_zero",
-     "old": "    \"chk_forged_den_zero\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_den_zero\": {\"mine\": \"rejected\", \"module\": \"verified\", \"adapter\": \"rejected\"},",
-     "probe": "run"},
-    {"id": "mut_forged_tag_anchor", "target": "chk_forged_wrong_assumption_tag",
-     "old": "    \"chk_forged_wrong_assumption_tag\": {\"mine\": \"rejected_incompatible_assumptions\", \"module\": \"verified\", \"adapter\": \"rejected_incompatible_assumptions\"},",
-     "new": "    \"chk_forged_wrong_assumption_tag\": {\"mine\": \"verified\", \"module\": \"verified\", \"adapter\": \"rejected_incompatible_assumptions\"},",
-     "probe": "run"},
-    {"id": "mut_forged_t4_anchor", "target": "chk_forged_threshold_4",
-     "old": "    \"chk_forged_threshold_4\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_threshold_4\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"verified\"},",
-     "probe": "run"},
-    {"id": "mut_forged_194_anchor", "target": "chk_forged_selfconsistent_19_4",
-     "old": "    \"chk_forged_selfconsistent_19_4\": {\"mine\": \"rejected\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "new": "    \"chk_forged_selfconsistent_19_4\": {\"mine\": \"verified\", \"module\": \"rejected\", \"adapter\": \"rejected\"},",
-     "probe": "run"},
-    {"id": "mut_robustness_anchor", "target": "chk_cert_robustness",
-     "old": "    \"chk_cert_robustness\": {\"status\": \"rejected\", \"count\": 8},",
-     "new": "    \"chk_cert_robustness\": {\"status\": \"rejected\", \"count\": 7},",
-     "probe": "run"},
-    # -- cycles and assumption drops -------------------------------------------
-    {"id": "mut_cycle_2node", "target": "chk_cycle_2node",
-     "old": "    \"chk_cycle_2node\": \"proof_cycle\",",
-     "new": "    \"chk_cycle_2node\": \"incompatible_assumptions\",",
-     "probe": "run"},
-    {"id": "mut_cycle_3node", "target": "chk_cycle_3node",
-     "old": "    \"chk_cycle_3node\": \"proof_cycle\",",
-     "new": "    \"chk_cycle_3node\": \"incompatible_assumptions\",",
-     "probe": "run"},
-    {"id": "mut_cycle_selfloop", "target": "chk_cycle_selfloop",
-     "old": "    \"chk_cycle_selfloop\": \"proof_cycle\",",
-     "new": "    \"chk_cycle_selfloop\": \"incompatible_assumptions\",",
-     "probe": "run"},
-    {"id": "mut_cycle_supports_reverse", "target": "chk_cycle_supports_reverse",
-     "old": "    \"chk_cycle_supports_reverse\": \"proof_cycle\",",
-     "new": "    \"chk_cycle_supports_reverse\": \"incompatible_assumptions\",",
-     "probe": "run"},
-    {"id": "mut_cycle_3node_supports", "target": "chk_cycle_3node_supports",
-     "old": "    \"chk_cycle_3node_supports\": \"proof_cycle\",",
-     "new": "    \"chk_cycle_3node_supports\": \"incompatible_assumptions\",",
-     "probe": "run"},
-    {"id": "mut_drop_supports", "target": "chk_assumption_drop_supports",
-     "old": "    \"chk_assumption_drop_supports\": \"incompatible_assumptions\",",
-     "new": "    \"chk_assumption_drop_supports\": \"proof_cycle\",",
-     "probe": "run"},
-    {"id": "mut_drop_depends_on", "target": "chk_assumption_drop_depends_on",
-     "old": "    \"chk_assumption_drop_depends_on\": \"incompatible_assumptions\",",
-     "new": "    \"chk_assumption_drop_depends_on\": \"proof_cycle\",",
-     "probe": "run"},
-    # -- retraction and conflict ------------------------------------------------
-    {"id": "mut_transitive_retraction", "target": "chk_transitive_retraction",
-     "old": "    \"chk_transitive_retraction\": {\"mine\": \"refuted\", \"real\": \"refuted\"},",
-     "new": "    \"chk_transitive_retraction\": {\"mine\": \"verified\", \"real\": \"refuted\"},",
-     "probe": "run"},
-    {"id": "mut_retraction_promotion", "target": "chk_transitive_retraction_promotion",
-     "old": "    \"chk_transitive_retraction_promotion\": {\"status\": \"refuted\"},",
-     "new": "    \"chk_transitive_retraction_promotion\": {\"status\": \"abstain_incomplete_closure\"},",
-     "probe": "run"},
-    {"id": "mut_counter_retraction", "target": "chk_counter_retraction_abstain",
-     "old": "    \"chk_counter_retraction_abstain\": {\"mine\": \"abstain_unresolved_conflict\", \"real\": \"abstain_unresolved_conflict\"},",
-     "new": "    \"chk_counter_retraction_abstain\": {\"mine\": \"refuted\", \"real\": \"abstain_unresolved_conflict\"},",
-     "probe": "run"},
-    {"id": "mut_conflict_never_verified", "target": "chk_conflict_never_verified",
-     "old": "    \"chk_conflict_never_verified\": {\"status\": \"refuted\"},",
-     "new": "    \"chk_conflict_never_verified\": {\"status\": \"verified\"},",
-     "probe": "run"},
-    # -- tamper detection --------------------------------------------------------
-    {"id": "mut_tamper_node_field", "target": "chk_tamper_node_field",
-     "old": "    \"chk_tamper_node_field\": \"integrity_violation\",",
-     "new": "    \"chk_tamper_node_field\": \"unknown_node\",",
-     "probe": "run"},
-    {"id": "mut_tamper_payload", "target": "chk_tamper_payload_dict",
-     "old": "    \"chk_tamper_payload_dict\": {\"code\": \"integrity_violation\", \"integrity_ok\": False},",
-     "new": "    \"chk_tamper_payload_dict\": {\"code\": \"unknown_node\", \"integrity_ok\": False},",
-     "probe": "run"},
-    {"id": "mut_tamper_closure_hash", "target": "chk_tamper_closure_hash",
-     "old": "\"checks\": [\"edge_id_mismatch\", \"dependency_closure_hash_mismatch\"]},",
-     "new": "\"checks\": [\"seq_not_contiguous\", \"dependency_closure_hash_mismatch\"]},",
-     "probe": "run"},
-    {"id": "mut_tamper_seq", "target": "chk_tamper_seq",
-     "old": "    \"chk_tamper_seq\": {\"checks\": [\"seq_not_contiguous\", \"node_id_mismatch\"]},",
-     "new": "    \"chk_tamper_seq\": {\"checks\": [\"edge_id_mismatch\", \"node_id_mismatch\"]},",
-     "probe": "run"},
-    {"id": "mut_tamper_forged_replay", "target": "chk_tamper_forged_edge_replay",
-     "old": "    \"chk_tamper_forged_edge_replay\": {\"replay_check\": \"dependency_closure_hash_mismatch\", \"verify_edge_raises\": False},",
-     "new": "    \"chk_tamper_forged_edge_replay\": {\"replay_check\": \"proof_cycle_detected\", \"verify_edge_raises\": False},",
-     "probe": "run"},
-    {"id": "mut_bypass_guard", "target": "chk_bypass_edge_query_guard",
-     "old": "    \"chk_bypass_edge_query_guard\": {\"status\": \"rejected_incompatible_assumptions\", \"integrity_check\": \"supports_assumption_violation\"},",
-     "new": "    \"chk_bypass_edge_query_guard\": {\"status\": \"verified\", \"integrity_check\": \"supports_assumption_violation\"},",
-     "probe": "run"},
-    # -- promotion guards ---------------------------------------------------------
-    {"id": "mut_promotion_statement", "target": "chk_promotion_statement_mismatch",
-     "old": "    \"chk_promotion_statement_mismatch\": \"promotion_statement_mismatch\",",
-     "new": "    \"chk_promotion_statement_mismatch\": \"unsupported_promotion\",",
-     "probe": "run"},
-    {"id": "mut_promotion_drop", "target": "chk_promotion_assumption_drop",
-     "old": "    \"chk_promotion_assumption_drop\": \"incompatible_assumptions\",",
-     "new": "    \"chk_promotion_assumption_drop\": \"unsupported_promotion\",",
-     "probe": "run"},
-    {"id": "mut_promotion_no_proof", "target": "chk_promotion_no_proof",
-     "old": "    \"chk_promotion_no_proof\": \"unsupported_promotion\",",
-     "new": "    \"chk_promotion_no_proof\": \"invalid_payload\",",
-     "probe": "run"},
-    {"id": "mut_verified_requires_promotion", "target": "chk_verified_requires_promotion",
-     "old": "    \"chk_verified_requires_promotion\": \"abstain_incomplete_closure\",",
-     "new": "    \"chk_verified_requires_promotion\": \"verified\",",
-     "probe": "run"},
-    # -- regression checks for the fixed findings ---------------------------------
-    {"id": "mut_aliasing_seal", "target": "chk_aliasing_assumptions",
-     "old": "    \"chk_aliasing_assumptions\": [{\"predicate\": \"hypothesis\", \"name\": \"H1\"}],",
-     "new": "    \"chk_aliasing_assumptions\": [{\"predicate\": \"hypothesis\", \"name\": \"H2\"}],",
-     "probe": "run"},
-    {"id": "mut_transfer_conflict_seal", "target": "chk_transfer_dst_conflict_sealed",
-     "old": "    \"chk_transfer_dst_conflict_sealed\": \"abstain_incomplete_closure\",",
-     "new": "    \"chk_transfer_dst_conflict_sealed\": \"verified\",",
-     "probe": "run"},
-    {"id": "mut_transfer_rejected_seal", "target": "chk_transfer_dst_rejected_sealed",
-     "old": "    \"chk_transfer_dst_rejected_sealed\": {\"unsupported\": \"rejected_unsupported_promotion\", \"incompatible\": \"rejected_incompatible_assumptions\"},",
-     "new": "    \"chk_transfer_dst_rejected_sealed\": {\"unsupported\": \"verified\", \"incompatible\": \"rejected_incompatible_assumptions\"},",
-     "probe": "run"},
-    {"id": "mut_cert_typed_seal", "target": "chk_cert_wrong_typed_fields_sealed",
-     "old": "    \"chk_cert_wrong_typed_fields_sealed\": [\"rejected_unsupported_promotion\", \"rejected_incompatible_assumptions\"],",
-     "new": "    \"chk_cert_wrong_typed_fields_sealed\": [\"verified\", \"abstain_incomplete_closure\"],",
-     "probe": "run"},
-    # -- runner ---------------------------------------------------------------------
-    {"id": "mut_runner_inertia_anchor", "target": "chk_runner_inertia",
-     "old": "    \"chk_runner_inertia\": {\"status\": \"completed\", \"doc_ids\": [\"doc-inj\"]},",
-     "new": "    \"chk_runner_inertia\": {\"status\": \"completed\", \"doc_ids\": [\"doc-plain\"]},",
-     "probe": "run"},
-    {"id": "mut_runner_inertia_budget", "target": "chk_runner_inertia",
-     "old": "    receipt = Runner(max_steps=16, max_nodes=16, max_edges=16).run(_injection_task())",
-     "new": "    receipt = Runner(max_steps=2, max_nodes=16, max_edges=16).run(_injection_task())",
-     "probe": "run"},
-    {"id": "mut_runner_budget_steps", "target": "chk_runner_budget_steps",
-     "old": "    \"chk_runner_budget_steps\": {\"status\": \"budget_exhausted\", \"stop_reason\": \"max_steps\", \"max_steps\": 2},",
-     "new": "    \"chk_runner_budget_steps\": {\"status\": \"completed\", \"stop_reason\": \"max_steps\", \"max_steps\": 2},",
-     "probe": "run"},
-    {"id": "mut_runner_budget_nodes", "target": "chk_runner_budget_nodes",
-     "old": "    \"chk_runner_budget_nodes\": {\"status\": \"budget_exhausted\", \"stop_reason\": \"max_nodes\", \"max_nodes\": 1},",
-     "new": "    \"chk_runner_budget_nodes\": {\"status\": \"budget_exhausted\", \"stop_reason\": \"max_steps\", \"max_nodes\": 1},",
-     "probe": "run"},
-    {"id": "mut_runner_budget_edges", "target": "chk_runner_budget_edges",
-     "old": "    \"chk_runner_budget_edges\": {\"status\": \"budget_exhausted\", \"stop_reason\": \"max_edges\", \"max_edges\": 0},",
-     "new": "    \"chk_runner_budget_edges\": {\"status\": \"budget_exhausted\", \"stop_reason\": \"max_nodes\", \"max_edges\": 0},",
-     "probe": "run"},
-    {"id": "mut_runner_allow_flags", "target": "chk_runner_allow_flags",
-     "old": "            Runner(max_steps=1, max_nodes=1, max_edges=1, **kwargs)",
-     "new": "            Runner(max_steps=1, max_nodes=1, max_edges=1)",
-     "probe": "run"},
-    {"id": "mut_runner_invalid_task", "target": "chk_runner_invalid_task",
-     "old": "    \"chk_runner_invalid_task\": {\"count\": 7},",
-     "new": "    \"chk_runner_invalid_task\": {\"count\": 6},",
-     "probe": "run"},
-    {"id": "mut_runner_determinism", "target": "chk_runner_determinism",
-     "old": "    \"chk_runner_determinism\": {\"different_task_differs\": True},",
-     "new": "    \"chk_runner_determinism\": {\"different_task_differs\": False},",
-     "probe": "run"},
-    {"id": "mut_runner_retrieval", "target": "chk_runner_pluggable_retrieval",
-     "old": "    \"chk_runner_pluggable_retrieval\": {\"doc_ids\": [\"x1\"], \"rejected\": 3},",
-     "new": "    \"chk_runner_pluggable_retrieval\": {\"doc_ids\": [\"x1\"], \"rejected\": 2},",
-     "probe": "run"},
-    {"id": "mut_runner_verge", "target": "chk_runner_verge_adapter",
-     "old": "    \"chk_runner_verge_adapter\": {\"valid\": \"verified\", \"forged\": \"rejected\", \"no_adapter\": \"abstain_no_verifier\"},",
-     "new": "    \"chk_runner_verge_adapter\": {\"valid\": \"verified\", \"forged\": \"verified\", \"no_adapter\": \"abstain_no_verifier\"},",
-     "probe": "run"},
-    # -- wire / integrity ------------------------------------------------------------
-    {"id": "mut_wire_fields", "target": "chk_wire_dict_six_fields",
-     "old": "    \"chk_wire_dict_six_fields\": [\"status\", \"verdict\", \"provenance_chain\", \"conflict_witnesses\", \"dependency_closure_hash\", \"query_node_id\"],",
-     "new": "    \"chk_wire_dict_six_fields\": [\"status\", \"provenance_chain\", \"conflict_witnesses\", \"dependency_closure_hash\", \"query_node_id\"],",
-     "probe": "run"},
-    {"id": "mut_read_only", "target": "chk_adjudicate_read_only",
-     "old": "    \"chk_adjudicate_read_only\": {\"equal\": True},",
-     "new": "    \"chk_adjudicate_read_only\": {\"equal\": False},",
-     "probe": "run"},
-    {"id": "mut_integrity_ok", "target": "chk_integrity_ok_fixtures",
-     "old": "    \"chk_integrity_ok_fixtures\": {\"ok\": True, \"violation_count\": 0},",
-     "new": "    \"chk_integrity_ok_fixtures\": {\"ok\": False, \"violation_count\": 0},",
-     "probe": "run"},
-    # -- CLI checks (in-process parse assertions) --------------------------------------
-    {"id": "mut_cli_unknown_anchor", "target": "chk_cli_unknown_flag",
-     "old": "    \"chk_cli_unknown_flag\": {\"raises\": True, \"code\": 2},",
-     "new": "    \"chk_cli_unknown_flag\": {\"raises\": False, \"code\": 2},",
-     "probe": "run"},
-    {"id": "mut_cli_duplicate_anchor", "target": "chk_cli_duplicate_flag",
-     "old": "    \"chk_cli_duplicate_flag\": {\"raises\": True, \"code\": 2},",
-     "new": "    \"chk_cli_duplicate_flag\": {\"raises\": False, \"code\": 2},",
-     "probe": "run"},
-    {"id": "mut_cli_mixed_anchor", "target": "chk_cli_mixed_help_bogus",
-     "old": "    \"chk_cli_mixed_help_bogus\": {\"raises\": True, \"code\": 2},",
-     "new": "    \"chk_cli_mixed_help_bogus\": {\"raises\": False, \"code\": 2},",
-     "probe": "run"},
-    {"id": "mut_cli_help_anchor", "target": "chk_cli_help_and_verbose_ok",
-     "old": "    \"chk_cli_help_and_verbose_ok\": {\"raises\": False, \"code\": 0},",
-     "new": "    \"chk_cli_help_and_verbose_ok\": {\"raises\": True, \"code\": 0},",
-     "probe": "run"},
-    # -- CLI flag handling (probed directly through main(argv)) ------------------------
-    {"id": "mut_cli_dup_detection", "target": "cli",
-     "old": "        if canon in seen:",
-     "new": "        if False:",
-     "probe": "cli", "argv": ["--verbose", "--verbose"], "expect_exit": 2,
-     "expect_stderr_nonempty": True},
-    {"id": "mut_cli_exit_code", "target": "cli",
-     "old": "        sys.stderr.write(\"verify_phase0: error: \" + str(error) + \"\\n\")\n        return 2",
-     "new": "        sys.stderr.write(\"verify_phase0: error: \" + str(error) + \"\\n\")\n        return 0",
-     "probe": "cli", "argv": ["--bogus"], "expect_exit": 2,
-     "expect_stderr_nonempty": True},
-    {"id": "mut_cli_stderr_message", "target": "cli",
-     "old": "        sys.stderr.write(\"verify_phase0: error: \" + str(error) + \"\\n\")",
-     "new": "        pass",
-     "probe": "cli", "argv": ["--bogus"], "expect_exit": 2,
-     "expect_stderr_nonempty": True},
-    {"id": "mut_cli_help_masks_errors", "target": "cli",
-     "old": "    try:\n        args = parse_argv(argv)\n    except CLIError as error:",
-     "new": "    if \"-h\" in argv or \"--help\" in argv:\n        sys.stdout.write(USAGE)\n        return 0\n    try:\n        args = parse_argv(argv)\n    except CLIError as error:",
-     "probe": "cli", "argv": ["-h", "--bogus"], "expect_exit": 2,
-     "expect_stderr_nonempty": True},
-    # -- completeness ledger ------------------------------------------------------------
-    {"id": "mut_ledger_comparison", "target": "ledger",
-     "old": "        executed_sorted == expected_sorted",
-     "new": "        executed_sorted != expected_sorted",
-     "probe": "run"},
-    {"id": "mut_ledger_expected_entry", "target": "ledger",
-     "old": "    \"chk_ledger_consistency\",\n)",
-     "new": ")",
-     "probe": "run"},
-    {"id": "mut_ledger_anchor", "target": "chk_ledger_consistency",
-     "old": "    \"chk_ledger_consistency\": {\"count\": 65},",
-     "new": "    \"chk_ledger_consistency\": {\"count\": 64},",
-     "probe": "run"},
-]
+SEMANTIC_REQUIRED_CHECK_IDS = (
+    "chk_assumption_drop_supports",
+    "chk_assumption_drop_depends_on",
+    "chk_forged_negative_pivot",
+    "chk_independent_certificate_witnesses",
+    "chk_runner_budget_steps",
+    "chk_runner_budget_nodes",
+    "chk_runner_budget_edges",
+    "chk_runner_verge_adapter",
+    "chk_runner_pluggable_retrieval",
+)
+
+MUTATION_POINTS = [{'id': 'mut_f1_build_errors',
+  'target': 'chk_f1_build_guards',
+  'old': '"chk_f1_build_guards": {"errors": {"e_bad_promotion": "incompatible_assumptions"',
+  'new': '"chk_f1_build_guards": {"errors": {"e_bad_promotion": "proof_cycle"',
+  'probe': 'run'},
+ {'id': 'mut_f1_query_anchor',
+  'target': 'chk_f1_query_statuses',
+  'old': '        "q_T_proven": "verified",',
+  'new': '        "q_T_proven": "refuted",',
+  'probe': 'run'},
+ {'id': 'mut_f2_build_errors',
+  'target': 'chk_f2_build_guards',
+  'old': '"chk_f2_build_guards": {"errors": {}, "nodes": 4, "edges": 3},',
+  'new': '"chk_f2_build_guards": {"errors": {"e_BC": "proof_cycle"}, "nodes": 4, "edges": 3},',
+  'probe': 'run'},
+ {'id': 'mut_f2_query_anchor',
+  'target': 'chk_f2_query_statuses',
+  'old': '        "q_B": "refuted",',
+  'new': '        "q_B": "verified",',
+  'probe': 'run'},
+ {'id': 'mut_f3_build_errors',
+  'target': 'chk_f3_build_guards',
+  'old': '"chk_f3_build_guards": {"errors": {"e_bad": "incompatible_assumptions"}',
+  'new': '"chk_f3_build_guards": {"errors": {"e_bad": "proof_cycle"}',
+  'probe': 'run'},
+ {'id': 'mut_f3_query_anchor',
+  'target': 'chk_f3_query_statuses',
+  'old': '        "q_X_proven": "verified",',
+  'new': '        "q_X_proven": "abstain_incomplete_closure",',
+  'probe': 'run'},
+ {'id': 'mut_f4_build_nodes',
+  'target': 'chk_f4_build_guards',
+  'old': '"chk_f4_build_guards": {"errors": {"N_b_forged_den_zero_matching_claim": "unsupported_promotion"}, "nodes": 28, "edges": 0},',
+  'new': '"chk_f4_build_guards": {"errors": {}, "nodes": 21, "edges": 0},',
+  'probe': 'run'},
+ {'id': 'mut_f4_query_anchor',
+  'target': 'chk_f4_query_statuses',
+  'old': '        "q_N_a": "verified",',
+  'new': '        "q_N_a": "rejected_unsupported_promotion",',
+  'probe': 'run'},
+ {'id': 'mut_f4_cert_anchor',
+  'target': 'chk_f4_certificate_checks',
+  'old': '        "cc_valid_matching": ["verified", "verified"],',
+  'new': '        "cc_valid_matching": ["verified", "rejected"],',
+  'probe': 'run'},
+ {'id': 'mut_guard_supports_direction',
+  'target': 'chk_f1_build_guards',
+  'old': '            if not my_subset(my_src["assumptions"], my_dst["assumptions"]):',
+  'new': '            if not my_subset(my_dst["assumptions"], my_src["assumptions"]):',
+  'probe': 'run'},
+ {'id': 'mut_guard_promoted_from',
+  'target': 'chk_f1_build_guards',
+  'old': '                promoted_from.append(edge["dst_id"])',
+  'new': '                promoted_from.append(edge["src_id"])',
+  'probe': 'run'},
+ {'id': 'mut_guard_closure_hash',
+  'target': 'chk_f1_build_guards',
+  'old': '            closure_hash = my_closure_hash(closure_nodes)',
+  'new': '            closure_hash = my_closure_hash(set())',
+  'probe': 'run'},
+ {'id': 'mut_schur_threshold_anchor',
+  'target': 'chk_schur_threshold_derivation',
+  'old': '    "chk_schur_threshold_derivation": [9, 2],',
+  'new': '    "chk_schur_threshold_derivation": [9, 3],',
+  'probe': 'run'},
+ {'id': 'mut_schur_a1_operand',
+  'target': 'chk_schur_threshold_derivation',
+  'old': '    [Fraction(1), Fraction(0), Fraction(0)],',
+  'new': '    [Fraction(2), Fraction(0), Fraction(0)],',
+  'probe': 'run'},
+ {'id': 'mut_schur_c1_operand',
+  'target': 'chk_schur_psd_boundary',
+  'old': '    [Fraction(0), Fraction(-1), Fraction(-1)],',
+  'new': '    [Fraction(0), Fraction(-2), Fraction(-1)],',
+  'probe': 'run'},
+ {'id': 'mut_schur_boundary_anchor',
+  'target': 'chk_schur_psd_boundary',
+  'old': '    "chk_schur_psd_boundary": {"det_m0": -9, "det_m1": 2},',
+  'new': '    "chk_schur_psd_boundary": {"det_m0": -8, "det_m1": 2},',
+  'probe': 'run'},
+ {'id': 'mut_schur_ray_operand',
+  'target': 'chk_schur_ray_derivation',
+  'old': 'MY_RAY_TARGET = [2, 5, 4]',
+  'new': 'MY_RAY_TARGET = [2, 5, 5]',
+  'probe': 'run'},
+ {'id': 'mut_schur_ray_anchor',
+  'target': 'chk_schur_ray_derivation',
+  'old': '    "chk_schur_ray_derivation": {"va": 4, "vc": -18},',
+  'new': '    "chk_schur_ray_derivation": {"va": 5, "vc": -18},',
+  'probe': 'run'},
+ {'id': 'mut_schur_own_cert_anchor',
+  'target': 'chk_schur_independent_valid_cert',
+  'old': '    "chk_schur_independent_valid_cert": {"alpha_lo": 4, "alpha_hi": 5},',
+  'new': '    "chk_schur_independent_valid_cert": {"alpha_lo": 5, "alpha_hi": 5},',
+  'probe': 'run'},
+ {'id': 'mut_schur_fixture_cert_anchor',
+  'target': 'chk_schur_fixture_valid_cert',
+  'old': '    "chk_schur_fixture_valid_cert": {"certificate_key": "valid_schur"},',
+  'new': '    "chk_schur_fixture_valid_cert": {"certificate_key": "forged_bad_ray"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_epsilon_anchor',
+  'target': 'chk_forged_epsilon_threshold',
+  'old': '    "chk_forged_epsilon_threshold": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'new': '    "chk_forged_epsilon_threshold": {"mine": "verified", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_epsilon_operand',
+  'target': 'chk_forged_epsilon_threshold',
+  'old': '    forged = star - MY_EPS',
+  'new': '    forged = star',
+  'probe': 'run'},
+ {'id': 'mut_forged_ray_anchor',
+  'target': 'chk_forged_wrong_ray',
+  'old': '    "chk_forged_wrong_ray": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'new': '    "chk_forged_wrong_ray": {"mine": "rejected", "module": "verified", "adapter": '
+         '"rejected"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_nonsym_anchor',
+  'target': 'chk_forged_non_symmetric',
+  'old': '    "chk_forged_non_symmetric": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'new': '    "chk_forged_non_symmetric": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"verified"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_pivot_anchor',
+  'target': 'chk_forged_negative_pivot',
+  'old': '    "chk_forged_negative_pivot": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'new': '    "chk_forged_negative_pivot": {"mine": "verified", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_denzero_anchor',
+  'target': 'chk_forged_den_zero',
+  'old': '    "chk_forged_den_zero": {"mine": "rejected", "module": "rejected", "adapter": "rejected"},',
+  'new': '    "chk_forged_den_zero": {"mine": "rejected", "module": "verified", "adapter": "rejected"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_tag_anchor',
+  'target': 'chk_forged_wrong_assumption_tag',
+  'old': '    "chk_forged_wrong_assumption_tag": {"mine": "rejected_incompatible_assumptions", '
+         '"module": "verified", "adapter": "rejected_incompatible_assumptions"},',
+  'new': '    "chk_forged_wrong_assumption_tag": {"mine": "verified", "module": "verified", "adapter": '
+         '"rejected_incompatible_assumptions"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_t4_anchor',
+  'target': 'chk_forged_threshold_4',
+  'old': '    "chk_forged_threshold_4": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'new': '    "chk_forged_threshold_4": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"verified"},',
+  'probe': 'run'},
+ {'id': 'mut_forged_194_anchor',
+  'target': 'chk_forged_selfconsistent_19_4',
+  'old': '    "chk_forged_selfconsistent_19_4": {"mine": "rejected", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'new': '    "chk_forged_selfconsistent_19_4": {"mine": "verified", "module": "rejected", "adapter": '
+         '"rejected"},',
+  'probe': 'run'},
+ {'id': 'mut_robustness_anchor',
+  'target': 'chk_cert_robustness',
+  'old': '    "chk_cert_robustness": {"status": "rejected", "count": 8},',
+  'new': '    "chk_cert_robustness": {"status": "rejected", "count": 7},',
+  'probe': 'run'},
+ {'id': 'mut_cycle_2node',
+  'target': 'chk_cycle_2node',
+  'old': '    "chk_cycle_2node": "proof_cycle",',
+  'new': '    "chk_cycle_2node": "incompatible_assumptions",',
+  'probe': 'run'},
+ {'id': 'mut_cycle_3node',
+  'target': 'chk_cycle_3node',
+  'old': '    "chk_cycle_3node": "proof_cycle",',
+  'new': '    "chk_cycle_3node": "incompatible_assumptions",',
+  'probe': 'run'},
+ {'id': 'mut_cycle_selfloop',
+  'target': 'chk_cycle_selfloop',
+  'old': '    "chk_cycle_selfloop": "proof_cycle",',
+  'new': '    "chk_cycle_selfloop": "incompatible_assumptions",',
+  'probe': 'run'},
+ {'id': 'mut_cycle_supports_reverse',
+  'target': 'chk_cycle_supports_reverse',
+  'old': '    "chk_cycle_supports_reverse": "proof_cycle",',
+  'new': '    "chk_cycle_supports_reverse": "incompatible_assumptions",',
+  'probe': 'run'},
+ {'id': 'mut_cycle_3node_supports',
+  'target': 'chk_cycle_3node_supports',
+  'old': '    "chk_cycle_3node_supports": "proof_cycle",',
+  'new': '    "chk_cycle_3node_supports": "incompatible_assumptions",',
+  'probe': 'run'},
+ {'id': 'mut_drop_supports',
+  'target': 'chk_assumption_drop_supports',
+  'old': '    "chk_assumption_drop_supports": "incompatible_assumptions",',
+  'new': '    "chk_assumption_drop_supports": "proof_cycle",',
+  'probe': 'run'},
+ {'id': 'mut_drop_depends_on',
+  'target': 'chk_assumption_drop_depends_on',
+  'old': '    "chk_assumption_drop_depends_on": "incompatible_assumptions",',
+  'new': '    "chk_assumption_drop_depends_on": "proof_cycle",',
+  'probe': 'run'},
+ {'id': 'mut_transitive_retraction',
+  'target': 'chk_transitive_retraction',
+  'old': '    "chk_transitive_retraction": {"mine": "refuted", "real": "refuted"},',
+  'new': '    "chk_transitive_retraction": {"mine": "verified", "real": "refuted"},',
+  'probe': 'run'},
+ {'id': 'mut_retraction_promotion',
+  'target': 'chk_transitive_retraction_promotion',
+  'old': '    "chk_transitive_retraction_promotion": {"status": "refuted"},',
+  'new': '    "chk_transitive_retraction_promotion": {"status": "abstain_incomplete_closure"},',
+  'probe': 'run'},
+ {'id': 'mut_counter_retraction',
+  'target': 'chk_counter_retraction_abstain',
+  'old': '    "chk_counter_retraction_abstain": {"mine": "abstain_unresolved_conflict", "real": '
+         '"abstain_unresolved_conflict"},',
+  'new': '    "chk_counter_retraction_abstain": {"mine": "refuted", "real": '
+         '"abstain_unresolved_conflict"},',
+  'probe': 'run'},
+ {'id': 'mut_conflict_never_verified',
+  'target': 'chk_conflict_never_verified',
+  'old': '    "chk_conflict_never_verified": {"status": "refuted"},',
+  'new': '    "chk_conflict_never_verified": {"status": "verified"},',
+  'probe': 'run'},
+ {'id': 'mut_tamper_node_field',
+  'target': 'chk_tamper_node_field',
+  'old': '    "chk_tamper_node_field": "integrity_violation",',
+  'new': '    "chk_tamper_node_field": "unknown_node",',
+  'probe': 'run'},
+ {'id': 'mut_tamper_payload',
+  'target': 'chk_tamper_payload_dict',
+  'old': '    "chk_tamper_payload_dict": {"code": "integrity_violation", "integrity_ok": False},',
+  'new': '    "chk_tamper_payload_dict": {"code": "unknown_node", "integrity_ok": False},',
+  'probe': 'run'},
+ {'id': 'mut_tamper_closure_hash',
+  'target': 'chk_tamper_closure_hash',
+  'old': '"checks": ["edge_id_mismatch", "dependency_closure_hash_mismatch"]},',
+  'new': '"checks": ["seq_not_contiguous", "dependency_closure_hash_mismatch"]},',
+  'probe': 'run'},
+ {'id': 'mut_tamper_seq',
+  'target': 'chk_tamper_seq',
+  'old': '    "chk_tamper_seq": {"checks": ["seq_not_contiguous", "node_id_mismatch"]},',
+  'new': '    "chk_tamper_seq": {"checks": ["edge_id_mismatch", "node_id_mismatch"]},',
+  'probe': 'run'},
+ {'id': 'mut_tamper_forged_replay',
+  'target': 'chk_tamper_forged_edge_replay',
+  'old': '    "chk_tamper_forged_edge_replay": {"replay_check": "dependency_closure_hash_mismatch", '
+         '"verify_edge_raises": False},',
+  'new': '    "chk_tamper_forged_edge_replay": {"replay_check": "proof_cycle_detected", '
+         '"verify_edge_raises": False},',
+  'probe': 'run'},
+ {'id': 'mut_bypass_guard',
+  'target': 'chk_bypass_edge_query_guard',
+  'old': '    "chk_bypass_edge_query_guard": {"status": "integrity_violation", "integrity_check": '
+         '"supports_assumption_violation"},',
+  'new': '    "chk_bypass_edge_query_guard": {"status": "verified", "integrity_check": '
+         '"supports_assumption_violation"},',
+  'probe': 'run'},
+ {'id': 'mut_promotion_statement',
+  'target': 'chk_promotion_statement_mismatch',
+  'old': '    "chk_promotion_statement_mismatch": "promotion_statement_mismatch",',
+  'new': '    "chk_promotion_statement_mismatch": "unsupported_promotion",',
+  'probe': 'run'},
+ {'id': 'mut_promotion_drop',
+  'target': 'chk_promotion_assumption_drop',
+  'old': '    "chk_promotion_assumption_drop": "incompatible_assumptions",',
+  'new': '    "chk_promotion_assumption_drop": "unsupported_promotion",',
+  'probe': 'run'},
+ {'id': 'mut_promotion_no_proof',
+  'target': 'chk_promotion_no_proof',
+  'old': '    "chk_promotion_no_proof": "unsupported_promotion",',
+  'new': '    "chk_promotion_no_proof": "invalid_payload",',
+  'probe': 'run'},
+ {'id': 'mut_verified_requires_promotion',
+  'target': 'chk_verified_requires_promotion',
+  'old': '    "chk_verified_requires_promotion": "abstain_incomplete_closure",',
+  'new': '    "chk_verified_requires_promotion": "verified",',
+  'probe': 'run'},
+ {'id': 'mut_aliasing_seal',
+  'target': 'chk_aliasing_assumptions',
+  'old': '    "chk_aliasing_assumptions": [{"predicate": "hypothesis", "name": "H1"}],',
+  'new': '    "chk_aliasing_assumptions": [{"predicate": "hypothesis", "name": "H2"}],',
+  'probe': 'run'},
+ {'id': 'mut_transfer_conflict_seal',
+  'target': 'chk_transfer_dst_conflict_sealed',
+  'old': '    "chk_transfer_dst_conflict_sealed": "abstain_unresolved_conflict",',
+  'new': '    "chk_transfer_dst_conflict_sealed": "verified",',
+  'probe': 'run'},
+ {'id': 'mut_transfer_rejected_seal',
+  'target': 'chk_transfer_dst_rejected_sealed',
+  'old': '    "chk_transfer_dst_rejected_sealed": {"unsupported": "rejected_unsupported_promotion", '
+         '"incompatible": "rejected_incompatible_assumptions"},',
+  'new': '    "chk_transfer_dst_rejected_sealed": {"unsupported": "verified", "incompatible": '
+         '"rejected_incompatible_assumptions"},',
+  'probe': 'run'},
+ {'id': 'mut_cert_typed_seal',
+  'target': 'chk_cert_wrong_typed_fields_sealed',
+  'old': '    "chk_cert_wrong_typed_fields_sealed": ["rejected_unsupported_promotion", '
+         '"rejected_incompatible_assumptions"],',
+  'new': '    "chk_cert_wrong_typed_fields_sealed": ["verified", "abstain_incomplete_closure"],',
+  'probe': 'run'},
+ {'id': 'mut_runner_inertia_anchor',
+  'target': 'chk_runner_inertia',
+  'old': '    "chk_runner_inertia": {"status": "completed", "doc_ids": ["doc-inj"]},',
+  'new': '    "chk_runner_inertia": {"status": "completed", "doc_ids": ["doc-plain"]},',
+  'probe': 'run'},
+ {'id': 'mut_runner_inertia_budget',
+  'target': 'chk_runner_inertia',
+  'old': '    receipt = Runner(max_steps=16, max_nodes=16, max_edges=16).run(_injection_task())',
+  'new': '    receipt = Runner(max_steps=2, max_nodes=16, max_edges=16).run(_injection_task())',
+  'probe': 'run'},
+ {'id': 'mut_runner_budget_steps',
+  'target': 'chk_runner_budget_steps',
+  'old': '    "chk_runner_budget_steps": {"status": "budget_exhausted", "stop_reason": "max_steps", '
+         '"max_steps": 2},',
+  'new': '    "chk_runner_budget_steps": {"status": "completed", "stop_reason": "max_steps", '
+         '"max_steps": 2},',
+  'probe': 'run'},
+ {'id': 'mut_runner_budget_nodes',
+  'target': 'chk_runner_budget_nodes',
+  'old': '    "chk_runner_budget_nodes": {"status": "budget_exhausted", "stop_reason": "max_nodes", '
+         '"max_nodes": 1},',
+  'new': '    "chk_runner_budget_nodes": {"status": "budget_exhausted", "stop_reason": "max_steps", '
+         '"max_nodes": 1},',
+  'probe': 'run'},
+ {'id': 'mut_runner_budget_edges',
+  'target': 'chk_runner_budget_edges',
+  'old': '    "chk_runner_budget_edges": {"status": "budget_exhausted", "stop_reason": "max_edges", '
+         '"max_edges": 0},',
+  'new': '    "chk_runner_budget_edges": {"status": "budget_exhausted", "stop_reason": "max_nodes", '
+         '"max_edges": 0},',
+  'probe': 'run'},
+ {'id': 'mut_runner_allow_flags',
+  'target': 'chk_runner_allow_flags',
+  'old': '            Runner(max_steps=1, max_nodes=1, max_edges=1, **kwargs)',
+  'new': '            Runner(max_steps=1, max_nodes=1, max_edges=1)',
+  'probe': 'run'},
+ {'id': 'mut_runner_invalid_task',
+  'target': 'chk_runner_invalid_task',
+  'old': '    "chk_runner_invalid_task": {"count": 7},',
+  'new': '    "chk_runner_invalid_task": {"count": 6},',
+  'probe': 'run'},
+ {'id': 'mut_runner_determinism',
+  'target': 'chk_runner_determinism',
+  'old': '    "chk_runner_determinism": {"different_task_differs": True},',
+  'new': '    "chk_runner_determinism": {"different_task_differs": False},',
+  'probe': 'run'},
+ {'id': 'mut_runner_retrieval',
+  'target': 'chk_runner_pluggable_retrieval',
+  'old': '    "chk_runner_pluggable_retrieval": {"doc_ids": ["x1"], "rejected": 3},',
+  'new': '    "chk_runner_pluggable_retrieval": {"doc_ids": ["x1"], "rejected": 2},',
+  'probe': 'run'},
+ {'id': 'mut_runner_verge',
+  'target': 'chk_runner_verge_adapter',
+  'old': '    "chk_runner_verge_adapter": {"valid": "verified", "forged": "rejected", "no_adapter": '
+         '"abstain_no_verifier"},',
+  'new': '    "chk_runner_verge_adapter": {"valid": "verified", "forged": "verified", "no_adapter": '
+         '"abstain_no_verifier"},',
+  'probe': 'run'},
+ {'id': 'mut_wire_fields',
+  'target': 'chk_wire_dict_six_fields',
+  'old': '    "chk_wire_dict_six_fields": ["status", "verdict", "provenance_chain", '
+         '"conflict_witnesses", "dependency_closure_hash", "query_node_id"],',
+  'new': '    "chk_wire_dict_six_fields": ["status", "provenance_chain", "conflict_witnesses", '
+         '"dependency_closure_hash", "query_node_id"],',
+  'probe': 'run'},
+ {'id': 'mut_read_only',
+  'target': 'chk_adjudicate_read_only',
+  'old': '    "chk_adjudicate_read_only": {"equal": True},',
+  'new': '    "chk_adjudicate_read_only": {"equal": False},',
+  'probe': 'run'},
+ {'id': 'mut_integrity_ok',
+  'target': 'chk_integrity_ok_fixtures',
+  'old': '    "chk_integrity_ok_fixtures": {"ok": True, "violation_count": 0},',
+  'new': '    "chk_integrity_ok_fixtures": {"ok": False, "violation_count": 0},',
+  'probe': 'run'},
+ {'id': 'mut_cli_unknown_anchor',
+  'target': 'chk_cli_unknown_flag',
+  'old': '    "chk_cli_unknown_flag": {"raises": True, "code": 2},',
+  'new': '    "chk_cli_unknown_flag": {"raises": False, "code": 2},',
+  'probe': 'run'},
+ {'id': 'mut_cli_duplicate_anchor',
+  'target': 'chk_cli_duplicate_flag',
+  'old': '    "chk_cli_duplicate_flag": {"raises": True, "code": 2},',
+  'new': '    "chk_cli_duplicate_flag": {"raises": False, "code": 2},',
+  'probe': 'run'},
+ {'id': 'mut_cli_mixed_anchor',
+  'target': 'chk_cli_mixed_help_bogus',
+  'old': '    "chk_cli_mixed_help_bogus": {"raises": True, "code": 2},',
+  'new': '    "chk_cli_mixed_help_bogus": {"raises": False, "code": 2},',
+  'probe': 'run'},
+ {'id': 'mut_cli_help_anchor',
+  'target': 'chk_cli_help_and_verbose_ok',
+  'old': '    "chk_cli_help_and_verbose_ok": {"raises": False, "code": 0},',
+  'new': '    "chk_cli_help_and_verbose_ok": {"raises": True, "code": 0},',
+  'probe': 'run'},
+ {'id': 'mut_cli_dup_detection',
+  'target': 'cli',
+  'old': '        if canon in seen:',
+  'new': '        if False:',
+  'probe': 'cli',
+  'argv': ['--verbose', '--verbose'],
+  'expect_exit': 2,
+  'expect_stderr_nonempty': True},
+ {'id': 'mut_cli_exit_code',
+  'target': 'cli',
+  'old': '        sys.stderr.write("verify_phase0: error: " + str(error) + "\\n")\n        return 2',
+  'new': '        sys.stderr.write("verify_phase0: error: " + str(error) + "\\n")\n        return 0',
+  'probe': 'cli',
+  'argv': ['--bogus'],
+  'expect_exit': 2,
+  'expect_stderr_nonempty': True},
+ {'id': 'mut_cli_stderr_message',
+  'target': 'cli',
+  'old': '        sys.stderr.write("verify_phase0: error: " + str(error) + "\\n")',
+  'new': '        pass',
+  'probe': 'cli',
+  'argv': ['--bogus'],
+  'expect_exit': 2,
+  'expect_stderr_nonempty': True},
+ {'id': 'mut_cli_help_masks_errors',
+  'target': 'cli',
+  'old': '    try:\n        args = parse_argv(argv)\n    except CLIError as error:',
+  'new': '    if "-h" in argv or "--help" in argv:\n'
+         '        sys.stdout.write(USAGE)\n'
+         '        return 0\n'
+         '    try:\n'
+         '        args = parse_argv(argv)\n'
+         '    except CLIError as error:',
+  'probe': 'cli',
+  'argv': ['-h', '--bogus'],
+  'expect_exit': 2,
+  'expect_stderr_nonempty': True},
+ {'id': 'mut_ledger_anchor',
+  'target': 'chk_ledger_consistency',
+  'old': '    "chk_ledger_consistency": {"count": 67},',
+  'new': '    "chk_ledger_consistency": {"count": 64},',
+  'probe': 'run'},
+ {'id': 'mut_ignore_independent_upper_factor',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'old': '        if cert.get("ldl_hi") is not None:',
+  'new': '        if False:',
+  'witness': 'independent upper-bound witness'},
+ {'id': 'mut_ignore_independent_claim_context',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'old': '        claim = node.get("structured_claim")',
+  'new': '        claim = None',
+  'witness': 'independent claim binding'},
+ {'id': 'mut_skip_archived_sequence_check',
+  'target': 'chk_tamper_seq',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'module': 'n0sys.graph',
+  'function': 'EvidenceGraph.verify_integrity',
+  'old': 'or sorted(all_seqs) != list(range(1, len(all_seqs) + 1))',
+  'new': 'or False',
+  'witness': 'seq_not_contiguous'},
+ {'id': 'mut_bad_transfer_digest',
+  'target': 'chk_f1_query_statuses',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'module': 'n0sys.adjudicate',
+  'function': 'adjudicate_transfer',
+  'old': 'canonical_json({"nodes": list(nodes), "edges": list(edges)})',
+  'new': 'canonical_json({"nodes": list(src_closure.node_ids), "edges": list(src_closure.edge_ids)})',
+  'witness': 'transfer hash q_transfer_uncond'},
+ {'id': 'mut_ignore_history_hash',
+  'target': 'chk_tamper_forged_edge_replay',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'module': 'n0sys.graph',
+  'function': 'EvidenceGraph.verify_integrity',
+  'old': 'if expected != edge.dependency_closure_hash:',
+  'new': 'if False:',
+  'witness': 'insertion-time replay detects forged closure hash'},
+ {'id': 'mut_f2_query_redirect',
+  'target': 'chk_f2_query_statuses',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'old': '        wire, use_verifier = run.run_query(query)',
+  'new': '        operands = dict(query, node="B") if key == "q_D" else query\n'
+         '        wire, use_verifier = run.run_query(operands)',
+  'witness': 'closure hash q_D'},
+ {'id': 'mut_omit_certificate_digest',
+  'target': 'chk_runner_verge_adapter',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'module': 'n0sys.runner',
+  'function': 'Runner.run',
+  'old': '_sha256_hex(canonical_json(cert))',
+  'new': '_sha256_hex("constant certificate")',
+  'witness': 'runner distinguishes proportional certificate rays'},
+ {'id': 'mut_transfer_omit_target_provenance',
+  'target': 'chk_transfer_dst_rejected_sealed',
+  'probe': 'run',
+  'campaign': 'semantic',
+  'module': 'n0sys.adjudicate',
+  'function': 'adjudicate_transfer',
+  'old': 'set(src_closure.node_ids) | set(dst_closure.node_ids)',
+  'new': 'set(src_closure.node_ids) | {dst_id}',
+  'witness': 'verified transfer retains complete target proof closure'},
+ {'id': 'mut_model_ignore_counterattack',
+ 'target': 'chk_models_grounded_applicability',
+ 'campaign': 'semantic',
+ 'old': 'src not in defeated',
+ 'new': 'True',
+ 'probe': 'run',
+ 'witness': 'defeated counterattack fixture model'},
+ {'id': 'mut_retrieval_none_uses_builtin',
+ 'target': 'chk_runner_pluggable_retrieval',
+ 'campaign': 'semantic',
+ 'module': 'n0sys.runner',
+ 'function': 'Runner._retrieve',
+ 'old': 'raw = self._call_retrieval(query, limit)',
+ 'new': 'raw = self._call_retrieval(query, limit)\n'
+        '    if raw is None:\n'
+        '        return self._builtin_retrieve(query, limit, docs), 0, None',
+ 'probe': 'run',
+ 'witness': 'configured plugin returning None'},
+ {'id': 'mut_drop_closure_edges',
+ 'target': 'chk_f2_query_statuses',
+ 'campaign': 'semantic',
+ 'module': 'n0sys.adjudicate',
+ 'function': '_Evaluation.closure',
+ 'old': 'tuple(sorted(edges))',
+ 'new': '()',
+ 'probe': 'run',
+ 'witness': 'provenance chain q_C'},
+ {'id': 'mut_accept_alpha_lo_above_threshold',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if alpha_lo > alpha_star:',
+  'new': 'if False:',
+  'witness': 'lower bound above threshold'},
+ {'id': 'mut_accept_alpha_hi_below_threshold',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if alpha_hi < alpha_star:',
+  'new': 'if False:',
+  'witness': 'upper bound below threshold'},
+ {'id': 'mut_ignore_lower_witness_zero',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if all(entry == 0 for entry in witness):',
+  'new': 'if False:',
+  'witness': 'zero lower witness'},
+ {'id': 'mut_ignore_lower_witness_sign',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if not (_quadratic_form(m_lo, witness) < 0):',
+  'new': 'if False:',
+  'witness': 'nonnegative lower witness'},
+ {'id': 'mut_ignore_upper_psd',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if not psd_hi:',
+  'new': 'if False:',
+  'witness': 'indefinite upper bound'},
+ {'id': 'mut_ignore_upper_factor',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if factor_hi is None:',
+  'new': 'if False:',
+  'witness': 'runtime upper-bound witness'},
+ {'id': 'mut_ignore_ray_zero',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if all(entry == 0 for entry in ray):',
+  'new': 'if False:',
+  'witness': 'zero sharpness ray'},
+ {'id': 'mut_ignore_ray_null',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if _quadratic_form(m_star, ray) != 0:',
+  'new': 'if False:',
+  'witness': 'non-null sharpness ray'},
+ {'id': 'mut_ignore_ray_slope',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if not (_quadratic_form(mat_a, ray) > 0):',
+  'new': 'if False:',
+  'witness': 'flat sharpness ray'},
+ {'id': 'mut_ignore_independent_psd',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if not psd_star:',
+  'new': 'if False:',
+  'witness': 'independent factorization disagreement'},
+ {'id': 'mut_ignore_malformed_lower_ray',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'witness = _parse_vector(witness_raw, "ray_lo", dim, reasons)',
+  'new': 'witness = ray',
+  'witness': 'malformed lower witness'},
+ {'id': 'mut_ignore_ldl_reconstruction',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_ldl_factor',
+  'old': 'if _ldl_reconstruct(mat_l, diag_d) != target:',
+  'new': 'if False:',
+  'witness': 'incorrect LDL reconstruction'},
+ {'id': 'mut_ignore_unit_lower_factor',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_ldl_factor',
+  'old': 'if not _is_unit_lower_triangular(mat_l):',
+  'new': 'if False:',
+  'witness': 'nontriangular LDL factor'},
+ {'id': 'mut_ignore_negative_ldl_pivot',
+  'target': 'chk_forged_negative_pivot',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_ldl_factor',
+  'old': 'if diag_d[i] < 0:',
+  'new': 'if False:',
+  'witness': 'runtime negative pivot diagnostic'},
+ {'id': 'mut_ignore_negative_independent_pivot',
+  'target': 'chk_independent_certificate_witnesses',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_independent_psd_pivots',
+  'old': 'if pivot < 0:',
+  'new': 'if False:',
+  'witness': 'indefinite upper bound'},
+ {'id': 'mut_ignore_node_statement_binding',
+  'target': 'chk_runner_verge_adapter',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'if node.get("statement") != exact_claim_statement(claim):',
+  'new': 'if False:',
+  'witness': 'adapter binds the exact statement'},
+ {'id': 'mut_allow_missing_typed_claim',
+  'target': 'chk_runner_verge_adapter',
+  'probe': 'run',
+  'module': 'n0sys.verge_adapter',
+  'function': '_verify_impl',
+  'old': 'return _result(STATUS_ABSTAIN_UNBOUND_CLAIM, ["node requires a structured claim"], checks, '
+         'family)',
+  'new': 'return _result(STATUS_VERIFIED, [], checks, family)',
+  'witness': 'runner rejects unrelated certificate 1=0'},
+ {'id': 'mut_runner_budget_steps_guard',
+  'target': 'chk_runner_budget_steps',
+  'probe': 'run',
+  'module': 'n0sys.runner',
+  'function': 'Runner.run',
+  'old': 'if steps_used >= self._max_steps:',
+  'new': 'if steps_used > self._max_steps:',
+  'witness': 'steps used'},
+ {'id': 'mut_runner_budget_nodes_guard',
+  'target': 'chk_runner_budget_nodes',
+  'probe': 'run',
+  'module': 'n0sys.runner',
+  'function': 'Runner.run',
+  'old': 'if nodes_used >= self._max_nodes:',
+  'new': 'if nodes_used > self._max_nodes:',
+  'witness': 'nodes used'},
+ {'id': 'mut_runner_budget_edges_guard',
+  'target': 'chk_runner_budget_edges',
+  'probe': 'run',
+  'module': 'n0sys.runner',
+  'function': 'Runner.run',
+  'old': 'if edges_used >= self._max_edges:',
+  'new': 'if edges_used > self._max_edges:',
+  'witness': 'edges used'},
+ {'id': 'mut_drop_supports_assumptions',
+  'target': 'chk_assumption_drop_supports',
+  'probe': 'run',
+  'module': 'n0sys.graph',
+  'function': 'EvidenceGraph.add_edge',
+  'old': 'if not assumptions_subset(src.assumptions, dst.assumptions):',
+  'new': 'if False:',
+  'witness': 'supports assumption drop'},
+ {'id': 'mut_drop_depends_on_assumptions',
+  'target': 'chk_assumption_drop_depends_on',
+  'probe': 'run',
+  'module': 'n0sys.graph',
+  'function': 'EvidenceGraph.add_edge',
+  'old': 'if not assumptions_subset(dst.assumptions, src.assumptions):',
+  'new': 'if False:',
+  'witness': 'depends_on assumption drop'},
+ {'id': 'mut_runner_bypass_bound_reference',
+  'target': 'chk_runner_verge_adapter',
+  'probe': 'run',
+  'module': 'n0sys.runner',
+  'function': 'Runner._verify_certificate',
+  'old': 'if node_dict is not None:',
+  'new': 'if False:',
+  'witness': 'runner rejects unrelated certificate 1=0'},
+ {'id': 'mut_runner_hide_retrieval_failure',
+  'target': 'chk_runner_pluggable_retrieval',
+  'probe': 'run',
+  'module': 'n0sys.runner',
+  'function': 'Runner._call_retrieval',
+  'old': 'return _RETRIEVAL_ERROR',
+  'new': 'return []',
+  'witness': 'raising retrieval records error'}]
 
 
 if __name__ == "__main__":

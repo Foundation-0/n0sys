@@ -9,8 +9,10 @@ tampering with stored records is detected and rejected.
 """
 
 import copy
+from functools import wraps
+from threading import RLock
 
-from .state import adjudication_state_hash, adjudication_transfer_state_hash
+from . import state as _state
 from .schema import (
     CONFLICT_KINDS,
     EDGE_KINDS,
@@ -24,10 +26,12 @@ from .schema import (
     assumptions_subset,
     canonical_assumptions,
     canonical_json,
+    claim_binding_error,
     compute_closure_hash,
     derive_edge_id,
     derive_node_id,
     edge_content,
+    exact_claim_statement,
     node_content,
     recompute_edge_id,
     recompute_node_id,
@@ -36,7 +40,7 @@ from .schema import (
 
 
 def _require_nonempty_string(value, field):
-    if not isinstance(value, str) or value == "":
+    if type(value) is not str or value == "":
         raise GraphInvariantError(
             "invalid_field",
             "field must be a non-empty string",
@@ -80,10 +84,46 @@ def _traverse_upstream(edges, root_id):
     return node_ids, edge_ids
 
 
+def _promotion_refs(node):
+    """Ancestry references recorded in a proven node's promotion annotation.
+
+    Returns (node_refs, edge_refs): a proven node rests on every
+    promoted_from node and on every support edge in its proof witness (and
+    through each such edge on its source node), so circular proof ancestry
+    through promotion references is detectable.
+    """
+    node_refs = []
+    edge_refs = []
+    payload = node.payload
+    if node.kind != "proven_under_assumptions" or not isinstance(payload, dict):
+        return node_refs, edge_refs
+    annotation = payload.get(PROMOTION_PAYLOAD_KEY)
+    if not isinstance(annotation, dict):
+        return node_refs, edge_refs
+    promoted_from = annotation.get("promoted_from")
+    if isinstance(promoted_from, list):
+        node_refs.extend(ref for ref in promoted_from if isinstance(ref, str))
+    proof = annotation.get("proof")
+    if isinstance(proof, dict) and proof.get("kind") == "support_edges":
+        edge_ids = proof.get("edge_ids")
+        if isinstance(edge_ids, list):
+            edge_refs.extend(ref for ref in edge_ids if isinstance(ref, str))
+    return node_refs, edge_refs
+
+
+def _locked(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class EvidenceGraph:
     """Append-only, content-addressed evidence graph (pure stdlib)."""
 
     def __init__(self):
+        self._lock = RLock()
         self._nodes = {}
         self._edges = {}
         self._seq = 0
@@ -93,54 +133,81 @@ class EvidenceGraph:
         """Last assigned append-only sequence number (0 when empty)."""
         return self._seq
 
-    def _next_seq(self):
-        self._seq += 1
-        return self._seq
+    @_locked
+    def _snapshot(self):
+        try:
+            report = self.verify_integrity()
+            if report["ok"]:
+                snapshot = copy.copy(self)
+                snapshot._nodes = copy.deepcopy(self._nodes)
+                snapshot._edges = copy.deepcopy(self._edges)
+                return snapshot
+        except (TypeError, ValueError, AttributeError, KeyError, RecursionError, GraphInvariantError) as error:
+            raise GraphInvariantError("integrity_violation", "unreadable graph snapshot") from error
+        raise GraphInvariantError("integrity_violation", "invalid graph snapshot", report)
+
+    @_locked
+    def _check_snapshot(self, snapshot):
+        if (self._seq != snapshot._seq or self._nodes != snapshot._nodes
+                or self._edges != snapshot._edges):
+            raise GraphInvariantError("integrity_violation", "graph changed during adjudication")
+
+    def _fixture_axiom(self, promotion, edge):
+        return False
 
     # ------------------------------------------------------------------
     # Read-only accessors
     # ------------------------------------------------------------------
 
+    @_locked
     def get_node(self, node_id):
+        _require_nonempty_string(node_id, "node_id")
         node = self._nodes.get(node_id)
         if node is None:
             raise GraphInvariantError(
                 "unknown_node", "no such node", {"node_id": node_id}
             )
-        return node
+        return copy.deepcopy(node)
 
+    @_locked
     def get_edge(self, edge_id):
+        _require_nonempty_string(edge_id, "edge_id")
         edge = self._edges.get(edge_id)
         if edge is None:
             raise GraphInvariantError(
                 "unknown_edge", "no such edge", {"edge_id": edge_id}
             )
-        return edge
+        return copy.deepcopy(edge)
 
+    @_locked
     def nodes(self):
         """All nodes ordered by (seq, node_id)."""
         return tuple(
-            self._nodes[key]
+            copy.deepcopy(self._nodes[key])
             for key in sorted(self._nodes, key=lambda k: (self._nodes[k].seq, k))
         )
 
+    @_locked
     def edges(self):
         """All edges ordered by (seq, edge_id)."""
         return tuple(
-            self._edges[key]
+            copy.deepcopy(self._edges[key])
             for key in sorted(self._edges, key=lambda k: (self._edges[k].seq, k))
         )
 
+    @_locked
     def adjudication_state_hash(self, node_id):
         """Live node cache key under a fixed verifier policy."""
-        return adjudication_state_hash(self, node_id)
+        return _state.adjudication_state_hash(self, node_id)
 
+    @_locked
     def adjudication_transfer_state_hash(self, edge_id):
         """Live key for a recorded transfer, including both endpoint states."""
-        return adjudication_transfer_state_hash(self, edge_id)
+        return _state.adjudication_transfer_state_hash(self, edge_id)
 
+    @_locked
     def upstream_closure(self, node_id):
-        """(node_ids, edge_ids) of the transitive upstream proof-DAG closure."""
+        """Upstream closure over explicit proof edges, excluding promotion references."""
         self.verify_node(node_id)
         node_ids, edge_ids = _traverse_upstream(self._edges.values(), node_id)
         return frozenset(node_ids), frozenset(edge_ids)
@@ -208,6 +275,7 @@ class EvidenceGraph:
     # Append-only insertion
     # ------------------------------------------------------------------
 
+    @_locked
     def add_node(self, kind, source_rev, locator, subject, statement,
                  assumptions=(), domain_tag="", payload=None, proof=None):
         """Append a new ClaimNode. Existing records are never touched.
@@ -219,11 +287,12 @@ class EvidenceGraph:
               node's assumptions must be a superset of both endpoint nodes'
               assumptions (no silent dropping).
           proof={"kind": "exact_certificate", "certificate": {...},
-                 "verifier": "name", "claim_node_id": optional}
+                 "verifier": "verge_adapter_reference", "claim_node_id": id,
+                 "claim": typed_conclusion}
               an independently checkable exact certificate; the adjudicator
-              re-verifies it at query time with a pluggable verifier.
+              checks it with the reference registry and a caller-supplied verifier.
         """
-        if kind not in NODE_KINDS:
+        if type(kind) is not str or kind not in NODE_KINDS:
             raise GraphInvariantError(
                 "invalid_node_kind",
                 "unknown node kind",
@@ -236,20 +305,26 @@ class EvidenceGraph:
         _require_nonempty_string(domain_tag, "domain_tag")
         if payload is None:
             payload = {}
-        if not isinstance(payload, dict):
+        if type(payload) is not dict:
             raise GraphInvariantError(
                 "invalid_payload", "payload must be a JSON object", {}
             )
-        payload = copy.deepcopy(payload)
+        if PROMOTION_PAYLOAD_KEY in payload:
+            raise GraphInvariantError("invalid_payload", "payload uses a reserved key")
         validate_pure_json(payload, "$.payload")
+        payload = copy.deepcopy(payload)
+        if "structured_claim" in payload:
+            self._check_claim(payload["structured_claim"], statement, domain_tag)
+        if kind != "proven_under_assumptions" and proof is not None:
+            raise GraphInvariantError("unsupported_promotion", "proof belongs on a promotion")
         canon_assumptions = canonical_assumptions(assumptions)
         if kind == "proven_under_assumptions":
             annotation = self._check_promotion(
-                subject, statement, canon_assumptions, payload, proof
+                subject, statement, canon_assumptions, domain_tag, payload, proof
             )
             payload[PROMOTION_PAYLOAD_KEY] = annotation
             validate_pure_json(payload, "$.payload")
-        seq = self._next_seq()
+        seq = self._seq + 1
         content = node_content(
             kind, source_rev, locator, subject, statement,
             list(canon_assumptions), domain_tag, payload, seq,
@@ -267,11 +342,44 @@ class EvidenceGraph:
             payload=payload,
             seq=seq,
         )
+        detached = copy.deepcopy(node)
         self._nodes[node_id] = node
-        return node
+        self._seq = seq
+        return detached
 
-    def _check_promotion(self, subject, statement, assumptions, payload, proof):
-        """Validate a promotion proof witness; return its annotation dict."""
+    @staticmethod
+    def _check_claim(claim, statement, domain_tag):
+        error = claim_binding_error(claim)
+        if error is not None:
+            raise GraphInvariantError("unsupported_promotion", error)
+        if claim["domain_tag"] != domain_tag:
+            raise GraphInvariantError("incompatible_assumptions", "typed claim changes domain")
+        if exact_claim_statement(claim) != statement:
+            raise GraphInvariantError("promotion_statement_mismatch", "statement disagrees with typed claim")
+
+    def _check_promotion(self, subject, statement, assumptions, domain_tag,
+                         payload, proof):
+        """Validate a promotion proof witness; return its annotation dict.
+
+        Write-time soundness rules (re-validated at query time by the
+        adjudicator, because conflicts and rejections can arrive later in
+        the append-only history):
+          * support_edges: every edge must exist, be a supports edge, and
+            its dst node must carry the identical subject and statement;
+            the new node's assumptions must be a superset of both endpoint
+            nodes' assumptions and of every proof edge's
+            assumptions_required (a conditional support cannot yield an
+            unconditional promotion); both endpoints must share the new
+            node's domain_tag (promotion never changes domain); and the
+            supporting premise (edge src) must not be a numerical
+            observation or a refutation record -- those kinds can never
+            carry proof.
+          * exact_certificate: the proof must carry a structured claim
+            binding (family, alpha_star, domain_tag) recording the exact
+            conclusion the certificate is asserted to prove; the
+            adjudicator binds the certificate's certified values to this
+            claim at query time.
+        """
         if PROMOTION_PAYLOAD_KEY in payload:
             raise GraphInvariantError(
                 "invalid_payload",
@@ -284,6 +392,8 @@ class EvidenceGraph:
                 "proven_under_assumptions requires a proof witness",
                 {},
             )
+        validate_pure_json(proof, "$.proof")
+        canonical_json(proof)
         proof_kind = proof.get("kind")
         promoted_from = []
         if proof_kind == "support_edges":
@@ -294,6 +404,9 @@ class EvidenceGraph:
                     "support_edges proof needs a non-empty edge_ids list",
                     {},
                 )
+            if (any(type(ref) is not str for ref in edge_ids)
+                    or len(edge_ids) != len(set(edge_ids)) or set(proof) != {"kind", "edge_ids"}):
+                raise GraphInvariantError("unsupported_promotion", "invalid or duplicate support references")
             for edge_id in edge_ids:
                 if not isinstance(edge_id, str):
                     raise GraphInvariantError(
@@ -316,6 +429,12 @@ class EvidenceGraph:
                         "proof edge dst does not carry the identical claim",
                         {"edge_id": edge_id},
                     )
+                if dst.domain_tag != domain_tag or src.domain_tag != domain_tag:
+                    raise GraphInvariantError(
+                        "incompatible_assumptions",
+                        "promotion changes domain_tag across the proof edge",
+                        {"edge_id": edge_id},
+                    )
                 if not assumptions_subset(dst.assumptions, assumptions):
                     raise GraphInvariantError(
                         "incompatible_assumptions",
@@ -328,6 +447,23 @@ class EvidenceGraph:
                         "promotion drops assumptions of the supporting proof",
                         {"edge_id": edge_id},
                     )
+                if not assumptions_subset(edge.assumptions_required, assumptions):
+                    raise GraphInvariantError(
+                        "incompatible_assumptions",
+                        "promotion drops assumptions required by the proof edge",
+                        {"edge_id": edge_id},
+                    )
+                if src.kind in ("numerical_observation", "refutation"):
+                    raise GraphInvariantError(
+                        "unsupported_promotion",
+                        "a numerical observation or refutation record can never "
+                        "serve as supporting proof",
+                        {"edge_id": edge_id, "src_kind": src.kind},
+                    )
+                if dst.kind != "claimed":
+                    raise GraphInvariantError("unsupported_promotion", "support destination must be an original claim")
+                if canonical_json(dst.payload.get("structured_claim")) != canonical_json(payload.get("structured_claim")):
+                    raise GraphInvariantError("unsupported_promotion", "support promotion changes typed claim")
                 promoted_from.append(edge.dst_id)
         elif proof_kind == "exact_certificate":
             certificate = proof.get("certificate")
@@ -339,34 +475,24 @@ class EvidenceGraph:
                     {},
                 )
             validate_pure_json(certificate, "$.certificate")
-            if not isinstance(verifier, str) or verifier == "":
-                raise GraphInvariantError(
-                    "unsupported_promotion",
-                    "exact_certificate proof needs a verifier name",
-                    {},
-                )
+            if verifier != "verge_adapter_reference":
+                raise GraphInvariantError("unsupported_promotion", "unregistered exact certificate verifier")
+            if set(proof) != {"kind", "certificate", "verifier", "claim", "claim_node_id"}:
+                raise GraphInvariantError("unsupported_promotion", "exact proof has an invalid field set")
+            binding = proof.get("claim")
+            self._check_claim(binding, statement, domain_tag)
+            if canonical_json(payload.get("structured_claim")) != canonical_json(binding):
+                raise GraphInvariantError("unsupported_promotion", "promotion has no matching authoritative typed claim")
             claim_node_id = proof.get("claim_node_id")
-            if claim_node_id is not None:
-                if not isinstance(claim_node_id, str):
-                    raise GraphInvariantError(
-                        "unsupported_promotion",
-                        "claim_node_id must be a string",
-                        {},
-                    )
-                claim = self.verify_node(claim_node_id)
-                if claim.subject != subject or claim.statement != statement:
-                    raise GraphInvariantError(
-                        "promotion_statement_mismatch",
-                        "claim node does not carry the identical claim",
-                        {"claim_node_id": claim_node_id},
-                    )
-                if not assumptions_subset(claim.assumptions, assumptions):
-                    raise GraphInvariantError(
-                        "incompatible_assumptions",
-                        "promotion drops assumptions of the claim node",
-                        {"claim_node_id": claim_node_id},
-                    )
-                promoted_from.append(claim_node_id)
+            if not isinstance(claim_node_id, str):
+                raise GraphInvariantError("unsupported_promotion", "exact proof requires an original claim")
+            claim = self.verify_node(claim_node_id)
+            if claim.domain_tag != domain_tag or not assumptions_subset(claim.assumptions, assumptions):
+                raise GraphInvariantError("incompatible_assumptions", "certificate promotion changes claim context")
+            if (claim.kind != "claimed" or claim.subject != subject or claim.statement != statement
+                    or canonical_json(claim.payload.get("structured_claim")) != canonical_json(binding)):
+                raise GraphInvariantError("promotion_statement_mismatch", "original claim does not match the exact conclusion")
+            promoted_from.append(claim_node_id)
         else:
             raise GraphInvariantError(
                 "unsupported_promotion",
@@ -378,19 +504,24 @@ class EvidenceGraph:
             "promoted_from": sorted(set(promoted_from)),
         }
 
+    @_locked
     def add_edge(self, edge_kind, src_id, dst_id, source_rev, locator,
                  scope="", assumptions_required=()):
         """Append a new EvidenceEdge under the fail-closed invariants.
 
         depends_on/supports edges must keep the proof-dependency DAG acyclic
-        (self-loops and longer cycles raise proof_cycle). A supports edge
-        requires assumptions(src) subset-of assumptions(dst); a depends_on
+        (self-loops and longer cycles raise proof_cycle; reachability follows
+        the full proof ancestry including promotion references). A supports
+        edge requires assumptions(src) subset-of assumptions(dst); a depends_on
         edge requires assumptions(dst) subset-of assumptions(src); violations
-        raise incompatible_assumptions (no silent hypothesis dropping).
-        transfers_to/refutes/retracts edges are recorded without an
-        assumption guard; the query-time adjudicator fails closed on them.
+        raise incompatible_assumptions (no silent hypothesis dropping). A
+        proof-dependency edge's assumptions_required must be carried by the
+        dependent endpoint, so a conditional support cannot yield an
+        unconditional derivation. transfers_to/refutes/retracts edges are
+        recorded without an assumption guard; the query-time adjudicator
+        fails closed on them.
         """
-        if edge_kind not in EDGE_KINDS:
+        if type(edge_kind) is not str or edge_kind not in EDGE_KINDS:
             raise GraphInvariantError(
                 "invalid_edge_kind",
                 "unknown edge kind",
@@ -400,11 +531,13 @@ class EvidenceGraph:
         dst = self.verify_node(dst_id)
         _require_nonempty_string(source_rev, "source_rev")
         _require_nonempty_string(locator, "locator")
-        if not isinstance(scope, str):
+        if type(scope) is not str:
             raise GraphInvariantError(
                 "invalid_field", "scope must be a string", {"field": "scope"}
             )
         canon_required = canonical_assumptions(assumptions_required)
+        if edge_kind in CONFLICT_KINDS and src_id == dst_id:
+            raise GraphInvariantError("conflict_self_loop", "self-conflict is forbidden")
         if edge_kind in PROOF_DEPENDENCY_KINDS:
             if src_id == dst_id:
                 raise GraphInvariantError(
@@ -413,6 +546,22 @@ class EvidenceGraph:
                     {"src_id": src_id, "edge_kind": edge_kind},
                 )
             self._check_acyclic(edge_kind, src_id, dst_id)
+            # A proof-dependency edge carrying required hypotheses is
+            # conditional: the dependent endpoint must carry every required
+            # assumption, otherwise the edge could silently yield an
+            # unconditional derivation between unconditional endpoints.
+            dependent = dst if edge_kind == "supports" else src
+            if not assumptions_subset(canon_required, dependent.assumptions):
+                raise GraphInvariantError(
+                    "incompatible_assumptions",
+                    "proof-dependency edge requires assumptions the dependent "
+                    "node does not carry",
+                    {
+                        "src_id": src_id,
+                        "dst_id": dst_id,
+                        "edge_kind": edge_kind,
+                    },
+                )
         if edge_kind == "supports":
             if not assumptions_subset(src.assumptions, dst.assumptions):
                 raise GraphInvariantError(
@@ -447,7 +596,7 @@ class EvidenceGraph:
                 )
         closure_nodes, _ = _traverse_upstream(self._edges.values(), src_id)
         closure_hash = compute_closure_hash(closure_nodes)
-        seq = self._next_seq()
+        seq = self._seq + 1
         content = edge_content(
             edge_kind, src_id, dst_id, source_rev, locator, scope,
             list(canon_required), closure_hash, seq,
@@ -465,11 +614,20 @@ class EvidenceGraph:
             dependency_closure_hash=closure_hash,
             seq=seq,
         )
+        detached = copy.deepcopy(edge)
         self._edges[edge_id] = edge
-        return edge
+        self._seq = seq
+        return detached
 
     def _check_acyclic(self, edge_kind, src_id, dst_id):
-        """Raise proof_cycle when the new proof-dependency edge closes a cycle."""
+        """Raise proof_cycle when the new proof-dependency edge closes a cycle.
+
+        Reachability follows the FULL proof-ancestry relation: proof
+        dependency edges plus the promotion references recorded in proven
+        nodes' annotations, so a cycle that runs through a promotion
+        reference (for example S supports T, promoted Tp refers to T, then
+        Tp supports S) is rejected at insertion time.
+        """
         if edge_kind == "depends_on":
             dependent, dependency = src_id, dst_id
         else:
@@ -481,29 +639,46 @@ class EvidenceGraph:
                 {"src_id": src_id, "dst_id": dst_id, "edge_kind": edge_kind},
             )
 
+    def _ancestry_successors(self, node_id):
+        """All proof-ancestry successors of node_id (dependency direction)."""
+        successors = []
+        for edge in self._edges.values():
+            if edge.edge_kind not in PROOF_DEPENDENCY_KINDS:
+                continue
+            dependent, dependency = _dependency_direction(edge)
+            if dependent == node_id:
+                successors.append(dependency)
+        node = self._nodes.get(node_id)
+        if node is not None:
+            node_refs, edge_refs = _promotion_refs(node)
+            successors.extend(node_refs)
+            for edge_ref in edge_refs:
+                edge = self._edges.get(edge_ref)
+                if edge is not None:
+                    successors.append(edge.src_id)
+        return successors
+
     def _reachable(self, start, goal):
-        """Breadth-first reachability over proof-dependency direction."""
+        """Breadth-first reachability over the full proof-ancestry relation."""
         if start == goal:
             return True
         seen = {start}
         stack = [start]
         while stack:
             current = stack.pop()
-            for edge in self._edges.values():
-                if edge.edge_kind not in PROOF_DEPENDENCY_KINDS:
-                    continue
-                dependent, dependency = _dependency_direction(edge)
-                if dependent == current and dependency not in seen:
-                    if dependency == goal:
-                        return True
-                    seen.add(dependency)
-                    stack.append(dependency)
+            for nxt in self._ancestry_successors(current):
+                if nxt == goal:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
         return False
 
     # ------------------------------------------------------------------
     # Full-state integrity audit
     # ------------------------------------------------------------------
 
+    @_locked
     def verify_integrity(self):
         """Re-derive every invariant from stored fields; return a report.
 
@@ -538,6 +713,19 @@ class EvidenceGraph:
                 validate_pure_json(node.payload, "$.payload")
             except GraphInvariantError as error:
                 flag("node_payload_invalid", {"node_id": node_id, "code": error.code})
+            if (type(node.kind) is not str or node.kind not in NODE_KINDS or type(node.seq) is not int
+                    or any(type(field) is not str or not field for field in (
+                        node.source_rev, node.locator, node.subject, node.statement, node.domain_tag
+                    )) or type(node.payload) is not dict):
+                flag("node_fields_invalid", {"node_id": node_id})
+                continue
+            if "structured_claim" in node.payload:
+                try:
+                    self._check_claim(node.payload["structured_claim"], node.statement, node.domain_tag)
+                except GraphInvariantError as error:
+                    flag("claim_invalid", {"node_id": node_id, "code": error.code})
+            if node.kind != "proven_under_assumptions" and PROMOTION_PAYLOAD_KEY in node.payload:
+                flag("reserved_promotion_metadata", {"node_id": node_id})
             if node.kind == "proven_under_assumptions":
                 stored = node.payload.get(PROMOTION_PAYLOAD_KEY)
                 user_payload = {
@@ -549,8 +737,13 @@ class EvidenceGraph:
                 try:
                     recomputed = self._check_promotion(
                         node.subject, node.statement,
-                        list(node.assumptions), user_payload, proof,
+                        list(node.assumptions), node.domain_tag,
+                        user_payload, proof,
                     )
+                    node_refs, edge_refs = _promotion_refs(node)
+                    if (any(self._nodes[ref].seq >= node.seq for ref in node_refs)
+                            or any(self._edges[ref].seq >= node.seq for ref in edge_refs)):
+                        flag("promotion_reference_not_prior", {"node_id": node_id})
                     if recomputed != stored:
                         flag("promotion_annotation_mismatch", {"node_id": node_id})
                 except Exception as error:
@@ -577,6 +770,12 @@ class EvidenceGraph:
                     flag("edge_assumptions_not_canonical", {"edge_id": edge_id})
             except GraphInvariantError as error:
                 flag("edge_assumptions_invalid", {"edge_id": edge_id, "code": error.code})
+            if (type(edge.edge_kind) is not str or edge.edge_kind not in EDGE_KINDS or type(edge.seq) is not int
+                    or type(edge.scope) is not str
+                    or any(type(field) is not str or not field for field in (
+                        edge.source_rev, edge.locator, edge.src_id, edge.dst_id
+                    )) or (edge.edge_kind in CONFLICT_KINDS and edge.src_id == edge.dst_id)):
+                flag("edge_fields_invalid", {"edge_id": edge_id})
             if edge.src_id not in self._nodes:
                 flag("dangling_src", {"edge_id": edge_id})
             if edge.dst_id not in self._nodes:
@@ -584,15 +783,32 @@ class EvidenceGraph:
 
         all_seqs = [node.seq for node in self._nodes.values()]
         all_seqs.extend(edge.seq for edge in self._edges.values())
-        if sorted(all_seqs) != list(range(1, len(all_seqs) + 1)):
+        if (type(self._seq) is not int or self._seq != len(all_seqs)
+                or any(type(seq) is not int for seq in all_seqs)
+                or sorted(all_seqs) != list(range(1, len(all_seqs) + 1))):
             flag("seq_not_contiguous", {"count": len(all_seqs)})
+
+        if any(v["check"] in {"edge_fields_invalid", "node_fields_invalid"} for v in violations):
+            return {"ok": False, "violation_count": len(violations), "violations": violations}
 
         ordered_edges = sorted(
             self._edges.values(), key=lambda edge: (edge.seq, edge.edge_id)
         )
+        prior_dependencies = {}
         for edge in ordered_edges:
-            prior = [other for other in ordered_edges if other.seq < edge.seq]
-            closure_nodes, _ = _traverse_upstream(prior, edge.src_id)
+            for endpoint in (edge.src_id, edge.dst_id):
+                if endpoint in self._nodes and self._nodes[endpoint].seq >= edge.seq:
+                    flag("edge_endpoint_not_prior", {"edge_id": edge.edge_id})
+            closure_nodes = {edge.src_id}
+            pending = [edge.src_id]
+            while pending:
+                for upstream in prior_dependencies.get(pending.pop(), ()):
+                    if upstream not in closure_nodes:
+                        closure_nodes.add(upstream)
+                        pending.append(upstream)
+            if edge.edge_kind in PROOF_DEPENDENCY_KINDS:
+                dependent, dependency = _dependency_direction(edge)
+                prior_dependencies.setdefault(dependent, []).append(dependency)
             expected = compute_closure_hash(closure_nodes)
             if expected != edge.dependency_closure_hash:
                 flag(
@@ -609,6 +825,22 @@ class EvidenceGraph:
             adjacency.setdefault(dependent, []).append(dependency)
             indegree[dependency] = indegree.get(dependency, 0) + 1
             indegree.setdefault(dependent, 0)
+        # Promotion references are proof ancestry too: a proven node rests
+        # on its promoted_from nodes and on its proof edges' sources, so
+        # circular proof ancestry through promotion references is detected.
+        for node_id, node in self._nodes.items():
+            node_refs, edge_refs = _promotion_refs(node)
+            targets = list(node_refs)
+            for edge_ref in edge_refs:
+                edge = self._edges.get(edge_ref)
+                if edge is not None:
+                    targets.append(edge.src_id)
+            for target in targets:
+                if target not in self._nodes:
+                    continue
+                adjacency.setdefault(node_id, []).append(target)
+                indegree[target] = indegree.get(target, 0) + 1
+                indegree.setdefault(node_id, 0)
         queue = [node for node in indegree if indegree[node] == 0]
         visited = 0
         while queue:
@@ -628,12 +860,26 @@ class EvidenceGraph:
                 if src is not None and dst is not None:
                     if not assumptions_subset(src.assumptions, dst.assumptions):
                         flag("supports_assumption_violation", {"edge_id": edge.edge_id})
+                    if not assumptions_subset(
+                        edge.assumptions_required, dst.assumptions
+                    ):
+                        flag(
+                            "edge_required_assumptions_violation",
+                            {"edge_id": edge.edge_id},
+                        )
             elif edge.edge_kind == "depends_on":
                 src = self._nodes.get(edge.src_id)
                 dst = self._nodes.get(edge.dst_id)
                 if src is not None and dst is not None:
                     if not assumptions_subset(dst.assumptions, src.assumptions):
                         flag("depends_on_assumption_violation", {"edge_id": edge.edge_id})
+                    if not assumptions_subset(
+                        edge.assumptions_required, src.assumptions
+                    ):
+                        flag(
+                            "edge_required_assumptions_violation",
+                            {"edge_id": edge.edge_id},
+                        )
 
         return {
             "ok": len(violations) == 0,
@@ -645,6 +891,7 @@ class EvidenceGraph:
     # Deterministic serialization
     # ------------------------------------------------------------------
 
+    @_locked
     def to_dict(self):
         """Canonical pure-JSON snapshot of the whole graph (seq-ordered)."""
         return {

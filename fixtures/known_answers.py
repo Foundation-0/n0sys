@@ -5,9 +5,9 @@ for the four fixtures F1 through F4. This loader reads them strictly as
 inert data (they are never executed or evaluated) and builds evidence
 graphs through the public n0sys graph API only. Every expected outcome is
 part of the fixture data, so independent verifiers can re-derive all known
-answers with zero shared code.
+answers using the fixture data.
 
-Locked consumption interface (docs/INTERFACE_CONTRACT.md section 12): each
+Locked consumption interface (INTERFACE_CONTRACT.md section 12): each
 Fixture exposes exactly build(graph), expected, and
 run_queries(graph, certificate_verifier=None). Supplementary module-level
 helpers (fixture_data, expected_node_statuses, check_certificates,
@@ -31,6 +31,7 @@ import copy
 import json
 import os
 
+from .benchmark import benchmark_graph
 from n0sys.adjudicate import adjudicate_node, adjudicate_transfer
 from n0sys.schema import SCHEMA_VERSION, GraphInvariantError, validate_pure_json
 from n0sys.verge_adapter import VergeAdapter, verify_quadratic_pencil_certificate
@@ -133,6 +134,8 @@ class Fixture:
                 resolved["certificate"] = copy.deepcopy(proof["certificate"])
             else:
                 raise ValueError("exact_certificate proof needs a certificate")
+            if "claim" in proof:
+                resolved["claim"] = copy.deepcopy(proof["claim"])
             if "claim_node_id" in proof:
                 key = proof["claim_node_id"]
                 if key not in nodes:
@@ -238,6 +241,7 @@ class Fixture:
         if build_result is None:
             raise ValueError("build the fixture before running queries")
         nodes = build_result["nodes"]
+        graph = benchmark_graph(graph, self._data, nodes, build_result["edges"])
         if certificate_verifier is None:
             certificate_verifier = self._default_certificate_verifier()
         results = {}
@@ -285,13 +289,14 @@ def fixture_data(fixture_id):
 
 
 def expected_node_statuses(fixture_id, build_result):
-    """{node_id: expected_status} for the node queries of a fixture."""
+    """Expected status keyed by (node_id, verifier_enabled)."""
     fixture = FIXTURES[fixture_id]
     nodes = build_result["nodes"]
     out = {}
     for query in fixture._data.get("queries", []):
         if "node" in query:
-            out[nodes[query["node"]]] = query["expected_status"]
+            enabled = bool(fixture._data.get("certificate_verifier")) and not query.get("no_verifier")
+            out[nodes[query["node"]], enabled] = query["expected_status"]
     return out
 
 
@@ -317,12 +322,8 @@ def check_certificates(fixture_id, adapter=None):
         cert = copy.deepcopy(certificates[cert_key])
         context = None
         if "node_context" in check:
-            context = {
-                "domain_tag": check["node_context"]["domain_tag"],
-                "assumptions": fixture._resolve_assumptions(
-                    check["node_context"].get("assumptions", [])
-                ),
-            }
+            context = copy.deepcopy(check["node_context"])
+            context["assumptions"] = fixture._resolve_assumptions(context.get("assumptions", []))
         module_result = verify_quadratic_pencil_certificate(cert)
         adapter_result = adapter.verify_certificate(cert, context)
         entry = {

@@ -31,6 +31,7 @@ import hashlib
 
 from .adjudicate import adjudicate_node, adjudicate_transfer
 from .graph import EvidenceGraph
+from .verge_adapter import ReferenceVergeBackend
 from .schema import (
     SCHEMA_VERSION,
     GraphInvariantError,
@@ -42,6 +43,7 @@ RUNNER_TOOL = "n0sys.runner"
 
 _STATUS_COMPLETED = "completed"
 _STATUS_BUDGET_EXHAUSTED = "budget_exhausted"
+_RETRIEVAL_ERROR = object()
 
 
 class RunnerError(ValueError):
@@ -75,13 +77,16 @@ def _is_inert(value):
     """True when value is pure inert JSON data (no floats/tuples/sets...)."""
     try:
         validate_pure_json(value, "$")
-    except GraphInvariantError:
+    except (GraphInvariantError, RecursionError):
         return False
     return True
 
 
 def _sha256_hex(text):
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    try:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError as error:
+        raise RunnerError("text to hash must be valid UTF-8") from error
 
 
 class Runner:
@@ -124,14 +129,12 @@ class Runner:
     def _call_retrieval(self, query, limit):
         """Call the pluggable retrieval interface; fail closed on errors."""
         retrieval = self._retrieval
-        if retrieval is None:
-            return None
         try:
             if callable(retrieval):
                 return retrieval(query, limit)
             return retrieval.retrieve(query, limit)
         except Exception:
-            return []
+            return _RETRIEVAL_ERROR
 
     def _certificate_verifier(self):
         """Adjudicator-protocol verifier derived from the pluggable adapter."""
@@ -162,12 +165,16 @@ class Runner:
         if adapter is None:
             return "abstain_no_verifier"
         try:
+            if node_dict is not None:
+                reference = ReferenceVergeBackend().verify_certificate(cert, node_dict)
+                if reference["status"] != "verified":
+                    return reference["status"]
             fn = getattr(adapter, "verify_certificate", None)
             if callable(fn):
                 result = fn(cert, node_dict)
                 if type(result) is dict:
                     status = result.get("status")
-                    if type(status) is str:
+                    if status in ("verified", "rejected", "rejected_incompatible_assumptions"):
                         return status
                 return "rejected"
             fn = getattr(adapter, "certificate_verifier", None)
@@ -187,7 +194,7 @@ class Runner:
                 return "rejected"
             if type(outcome) is dict:
                 status = outcome.get("status")
-                if type(status) is str:
+                if status in ("verified", "rejected", "rejected_incompatible_assumptions"):
                     return status
             return "rejected"
         except Exception:
@@ -213,12 +220,14 @@ class Runner:
         return matched[:limit]
 
     def _retrieve(self, query, limit, docs):
-        """Return (doc_ids, rejected_count) from the retrieval interface."""
+        """Return (doc_ids, rejected_count, error) from the retrieval interface."""
+        if self._retrieval is None:
+            return self._builtin_retrieve(query, limit, docs), 0, None
         raw = self._call_retrieval(query, limit)
-        if raw is None:
-            return self._builtin_retrieve(query, limit, docs), 0
+        if raw is _RETRIEVAL_ERROR:
+            return [], 0, "retrieval_exception"
         if type(raw) is not list:
-            return [], 1
+            return [], 1, None
         doc_ids = []
         rejected = 0
         for item in raw:
@@ -232,7 +241,7 @@ class Runner:
             else:
                 rejected += 1
         doc_ids.sort()
-        return doc_ids[:limit], rejected
+        return doc_ids[:limit], rejected, None
 
     # ------------------------------------------------------------------
     # Bounded task execution
@@ -249,6 +258,11 @@ class Runner:
             raise RunnerError("task must be a dict")
         if not _is_inert(task):
             raise RunnerError("task must be pure inert JSON data")
+        try:
+            task_digest = _sha256_hex(canonical_json(task))
+            task = copy.deepcopy(task)
+        except (GraphInvariantError, RecursionError) as error:
+            raise RunnerError("task cannot be canonically serialized") from error
         task_id = _require_str(task, "task_id", "task")
         steps = task.get("steps")
         if type(steps) is not list:
@@ -265,6 +279,21 @@ class Runner:
             if type(text) is not str:
                 raise RunnerError("corpus entry needs a string text")
             docs.append(doc)
+
+        identifiers = set()
+        for step in steps:
+            if type(step) is not dict:
+                raise RunnerError("every step must be a dict")
+            op = step.get("op")
+            if op != "retrieve" or "key" in step:
+                key = _require_str(step, "key", "operation")
+                if key in identifiers:
+                    raise RunnerError("duplicate operation key: " + key)
+                identifiers.add(key)
+            if op == "query":
+                fields = set(step) & {"node", "transfer_src", "transfer_dst"}
+                if fields not in ({"node"}, {"transfer_src", "transfer_dst"}):
+                    raise RunnerError("query needs exactly one node or both transfer endpoints")
 
         graph = EvidenceGraph()
         nodes = {}
@@ -289,13 +318,16 @@ class Runner:
                 limit = step.get("limit", 8)
                 if type(limit) is not int or limit < 0:
                     raise RunnerError("retrieve limit must be a nonnegative int")
-                doc_ids, rejected = self._retrieve(query, limit, docs)
-                operations.append({
+                doc_ids, rejected, error = self._retrieve(query, limit, docs)
+                operation = {
                     "op": "retrieve",
                     "query": query,
                     "doc_ids": doc_ids,
                     "rejected": rejected,
-                })
+                }
+                if error is not None:
+                    operation["error"] = error
+                operations.append(operation)
                 steps_used += 1
             elif op == "add_node":
                 if nodes_used >= self._max_nodes:
@@ -424,6 +456,8 @@ class Runner:
                     "op": "query",
                     "key": key,
                     "status": result.status,
+                    "query_sha256": _sha256_hex(canonical_json(step)),
+                    "result_sha256": _sha256_hex(canonical_json(result.to_dict())),
                 })
                 steps_used += 1
             elif op == "verify_certificate":
@@ -439,6 +473,9 @@ class Runner:
                             "verify_certificate references an unknown node key"
                         )
                     node_dict = graph.get_node(nodes[ref]).to_dict()
+                    if "structured_claim" in node_dict["payload"]:
+                        node_dict["structured_claim"] = node_dict["payload"]["structured_claim"]
+                context_digest = _sha256_hex(canonical_json(node_dict))
                 outcome = self._verify_certificate(
                     copy.deepcopy(cert), node_dict
                 )
@@ -446,6 +483,8 @@ class Runner:
                     "op": "verify_certificate",
                     "key": key,
                     "status": outcome,
+                    "certificate_sha256": _sha256_hex(canonical_json(cert)),
+                    "node_context_sha256": context_digest,
                 })
                 steps_used += 1
             else:
@@ -455,6 +494,7 @@ class Runner:
             "schema_version": SCHEMA_VERSION,
             "tool": RUNNER_TOOL,
             "task_id": task_id,
+            "task_sha256": task_digest,
             "status": status,
             "stop_reason": stop_reason,
             "allow_network": False,

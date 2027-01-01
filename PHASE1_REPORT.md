@@ -1,110 +1,186 @@
-# Phase 1 Deterministic Structural Controls and Impossibility Witnesses
+# n0sys Phase 1: Exact Adjudication Verification Report
 
-This report covers the Phase 1 extension of the n0sys deterministic control layer. All five acceptance gates pass. The typed live-state arm answers 134/134 decisions correctly. A cache keyed on proof hashes alone returns 12 stale approvals after an upstream retraction, while the proof digest itself never changes.
+Phase 1 extends the R4-sealed Phase 0 baseline with three exact canonical
+JSON fixtures (F5, F6, F7) and an anti-self-seal verification suite.
+The benchmark counts and bounds are recomputed from the fixture JSON by
+`n0sys/independent_checks.py`, which imports only the Python standard library.
+`n0sys/verify_phase1.py` checks the same fixtures against the graph API.
 
-Scope: these are constructed deterministic structural controls and impossibility witnesses over finite, fully specified operators. No model, retrieval index, unseen corpus or network service participated. This is not an empirical LLM discovery or retrieval benchmark; empirical testing (Phase 2) remains open. The scope tag is N1_provisional with empirical set to false.
+F5 through F7 use allowlisted synthetic proof witnesses. Their `verified`
+results depend on the fixture harness. For those promotions, the stock engine
+returns `rejected_unsupported_promotion`. The fixtures also supply the
+`refutes` and `retracts` edges that drive the withdrawal cases.
 
-## Scorecard
+This report covers verification of the synthetic fixtures. The discovery
+benchmark also called Phase 1 in [the experiment brief](docs/ISSUE1_EXCERPT.md)
+has yet to run.
 
-Each cell counts correct decisions out of the fixture total. The same 134 questions, evidence snapshots and answer key apply to all four arms. For binary queries only a verified verdict counts as admit; an abstention withholds admission without declaring the statement false.
+## F5: 72-Chain Singleton vs. Contested Adjudication Benchmark
 
-| Fixture | A scalar | B local | C proof cache | D typed live state |
-|---|---:|---:|---:|---:|
-| F1 conditional proof | 4/6 | 6/6 | 6/6 | 6/6 |
-| F2 withdrawn observation | 4/4 | 4/4 | 4/4 | 4/4 |
-| F3 misleading vocabulary | 4/6 | 6/6 | 6/6 | 6/6 |
-| F4 Schur certificate | 12/13 | 13/13 | 13/13 | 13/13 |
-| F5 singleton evidence | 56/72 | 72/72 | 72/72 | 72/72 |
-| F6 pair and four worlds | 2/6 | 2/6 | 6/6 | 6/6 |
-| F7 contested transfers | 1/3 | 3/3 | 3/3 | 3/3 |
-| F8 append histories | 12/24 | 12/24 | 12/24 | 24/24 |
-| Total | 95/134 | 118/134 | 122/134 | 134/134 |
+Fixture: `fixtures/F5_singleton_vs_contested_72.json`
 
-## The four arms
+### Composition
 
-A, `scalar_global_threshold`: one global rational cutpoint on a surface score, swept over every candidate cut in both directions, keeping the best in-sample fit.
+| Category | Count | Exact rational score | Expected status |
+|---|---|---|---|
+| Weak closure-valid singletons | 52 | 1/4 | verified |
+| Strong closure-valid singletons | 20 | 3/4 (x10), 7/8 (x10) | verified |
+| Contested pairs (invalid competitor) | 10 | 1/2 | refuted |
+| Contested pairs (valid winner) | 10 | 3/4 | verified |
+| Revoked singletons (transitive retracts) | 5 | 3/4 | refuted |
 
-B, `pairwise_local_only`: decides from the queried endpoints, their incident edges and one-hop neighborhood only, using the best deterministic in-sample rule per identical local view. No world label, query index or transitive lookup.
+Total valid singletons: 72 (52 weak + 20 strong).
 
-C, `cached_proof_hash_only`: reuses a stored verdict when the source proof digest matches, and adjudicates live on a miss. Independent graphs start cold.
+### Threshold impossibility (exact rational sweep)
 
-D, `n0sys_typed_global_closure`: the Phase 0 adjudicator, with cache keys taken from the live adjudication state described below.
+An exhaustive sweep over every interval partition induced by the score set
+{1/4, 1/2, 3/4, 7/8}, under both `<` and `<=` conventions, proves:
 
-## Acceptance gates
+- **0** single global rational thresholds achieve perfect separation (all
+  72 valid singletons accepted AND all 10 contested pairs correctly
+  arbitrated).
 
-`gate_1`: the best global scalar threshold still makes errors on F5 and F7, so no single surface cutpoint solves the suite.
+- When a threshold correctly separates all 10 contested pairs (accepts 3/4,
+  rejects 1/2), it achieves AT MOST **20**/72 valid singletons (the 52 weak
+  singletons at 1/4 are necessarily rejected).
 
-`gate_2`: on F6 the paired graphs share one local feature and identical typed profiles, the local arm answers exactly 1 of 2 pair cases and 1 of 4 world cases correctly, all 12 probe bounds equal 1/4, and the live verdicts differ while the local views are identical.
+- Accepting all 52 weak singletons requires `tau < 1/4` for `score > tau`
+  and `tau <= 1/4` for `score >= tau`. Either convention also accepts the
+  invalid competitors at 1/2 and fails all 10 contested pairs.
 
-`gate_3`: on F8, for both retraction and refutation histories and for both node and transfer queries, the stored proof digest stays constant across the six-event history while the cache arm returns a stale verified verdict at withdrawal.
+### Split protocol results (n0sys closure eligibility + contested arbitration)
 
-`gate_4`: the typed arm is fully fresh. Each history yields five distinct state keys, cache hits occur only on unrelated appends, every typed decision equals the answer key and the live adjudication, Phase 0 still passes, and the typed arm scores full marks on every fixture.
-
-`gate_5`: the scope tag reads N1_provisional with empirical false, keeping the honest scope accounting machine-checked.
-
-## Fixture notes
-
-### F5 singleton calibration split
-
-72 singleton claims: 52 unsupported records with high surface scores and 20 corroborated records with an independent replay source, arranged so the score bins overlap (3/4, 4/5, 7/8, 19/20). Any threshold on the surface score alone misclassifies at least 16 cases.
-
-The best upper tail attains 16 errors (4 false positives, 12 false negatives) and the best achievable F1 is 7/12. The typed arm admits all 20 corroborated records and withholds all 52 unsupported ones, 72/72.
-
-### F6 pairwise-blind global closure
-
-Two graph pairs whose queried endpoints present byte-identical local one-hop views but opposite live verdicts (verified versus refuted), because the deciding difference sits on a remote edge outside the local view. Every deterministic rule restricted to the local observation scores at most 1/2 on the pair.
-
-A four-world family adds 11 probes (the empty probe, four singleton probes, six pair probes) that all return the same zero response in every world; optimal success under a uniform prior is 1/4. The typed arm reads the proof dependencies and answers 6/6.
-
-### F7 threshold impossibility witness
-
-Three candidates scored 1/4, 1/2 and 3/4 with desired accept mask 101. The middle candidate's proof chain carries a remote refutation, so any monotone threshold in either direction makes at least 1 error in 3. The typed arm returns verified, refuted, verified, 3/3.
-
-### F8 retraction cache invalidation
-
-R supports Q, P depends on Q, P supports A, and a transfer from A to B is recorded after all proof edges. Appending a retraction of R leaves the stored proof digest of A unchanged at b3c39a3b50f7cfeedecddf3f73f0f50dcad560c05b761c071c51aa74a498ba0a while the live verdict flips to refuted.
-
-The cache arm keeps returning the stale verified verdict through the final three events of each history: 2 histories, 2 questions each, 3 stale answers each, 12 stale approvals in total. The typed arm invalidates on every relevant change and agrees with live adjudication on 24/24.
-
-## The cache-key fix
-
-`n0sys/state.py` adds `adjudication_state_hash(node_id)` and `adjudication_transfer_state_hash(edge_id)`, also exposed as methods on `EvidenceGraph`. The node key binds a format tag, the root, the sorted promotion-aware proof nodes, the full sorted node and edge records, incident proof and conflict edges, counter-challenges and recorded incoming transfer proposals.
-
-The transfer key binds the exact proposed edge and both endpoint node keys. Record IDs are verified before hashing.
-
-For a fixed verifier policy these inputs cover the evidence the query engine consults, so any relevant append changes the key even when a status stays unchanged. Applications must keep the verifier policy inside the cache namespace, serialize graph appends with lookup and computation, and avoid reusing keys across changes to external verifier state.
-
-Conservative inclusion of boundary edges can cause extra misses. No throughput or universal cache-safety claim is made.
-
-## Verification receipts
-
-Phase 0: 65/65 independent checks pass and 79/79 in-memory mutants are killed. The three-mode stdout digests c80a496faca17c8d1d93e6979d9d23fc6c1acd476c58b95d5ef46ae14f44f7f5 (verifier) and 1a0ea0672fcf9fc2dc6ed630bbb24facbe0aa754f6762f8d063d6349be5a60f0 (mutation suite) are byte-identical to the Phase 0 receipt on the base branch.
-
-Phase 1: 2,539/2,539 named comparisons pass across 211 graph snapshots, 134 complete decision records, every sweep entry, the optima and all five gates. `verify_phase1.py` shares no code with the package, the benchmark, the loader or the Phase 0 checker; it consumes benchmark output over a JSON subprocess boundary.
-
-Mutation audit: 91/91 assigned mutants killed with zero survivors, misattributions or crashes, covering 33 runtime faults, 9 input mutations and 49 receipt corruptions, all in memory.
-
-R4 parity: byte-identical stdout and empty stderr for each tool under `-I -B`, `-I -O -B` and `-I -B -W error`. AST lint covered 17 Python files with zero bare assertions and zero violations, and no bytecode caches were present.
-
-Manifest: `SHA256SUMS.txt` lists 34 files covering all code, fixtures, receipts and bundled documentation, and all 34 hashes verify. It excludes itself and this report, which quotes its digest.
-
-| Output | SHA-256 |
+| Metric | Result |
 |---|---|
-| `BENCHMARK_PHASE1.json` | 505f36fdfefebfb0cd02b3ac7cbac19bd941fb06a6bde740e8b55ddb851328c2 |
-| `VERIFY_PHASE1.json` | f5e0ea06463ac08511dd1e2be10eabf73b7a4b3919fd8019a595fb9671a54e35 |
-| `MUTATIONS_PHASE1.json` | 7aaca748cf485ce7b884d00294a9da5752f9f700339a02c392713f504c75abc3 |
-| `R4_PHASE0_RECEIPT.json` | 0796ddc30c108d3775b9a4940a4cb61fd51e75a52edc786bde042a559b90eba2 |
-| `R4_RECEIPT.json` | 969894f66c2b08f9458ae0e164698b4dd8faba736d34f17e60d55ee3e06ae9ba |
-| `SHA256SUMS.txt` | 3d2ff9a4e4fe79b0d3e3bddd5fcec835c195e7b7000a515359a45999ec2573c4 |
+| Valid singletons verified | 72/72 |
+| Contested pairs correctly arbitrated | 10/10 |
+| Revoked singletons refuted | 5/5 |
 
-## Reproduction
+The split protocol uses the proof closure and its witnesses to determine
+eligibility. It resolves the fixture's withdrawals across the transitive
+closure. The table records the results with the synthetic witnesses enabled.
 
-Run from the repository root. The verification path is read-only.
+## F6: Pairwise-Indistinguishability and 4-World Probe Impossibility
 
-```sh
-export CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1
-python3 -I -B run_r4.py --check
-sha256sum -c SHA256SUMS.txt
-```
+Fixture: `fixtures/F6_pairwise_impossibility_G1_G2.json`
 
-Use `--write` in place of `--check` to regenerate both receipt sets after a deliberate edit. The harness runs each tool under `python3 -I -B`, `python3 -I -O -B` and `python3 -I -B -W error`, using only the standard library, integer operations and exact rational arithmetic.
+### G1 vs G2 witness
+
+- G1 has original nodes A, B and C. The support edge from A to B supplies
+  the fixture witness for the promotion of B.
+
+- G2 has the identical records and appends the withdrawal from C to A.
+
+- The local pairwise feature tuple (src_statement, dst_statement, edge_kind)
+  on edge (A, B) is **byte-identical** in G1 and G2:
+  `("Statement A holds", "Statement B holds", "supports")`.
+
+- Both proof closures contain A, B and the promoted B. They have the same
+  `dependency_closure_hash`. The withdrawal appears in G2's conflict witnesses.
+
+- Adjudication verdicts are **opposite**: G1 returns `verified`, G2 returns
+  `refuted` (the retracts edge from C to A propagates transitively through
+  the supports edge from A to B).
+
+A classifier that sees only the statement pair and edge kind on (A, B)
+gets the same input in both graphs. The withdrawal changes the correct verdict.
+
+### 4-world <=2-probe impossibility witness
+
+Four probe worlds (W0, W1, W2, W3), each with exactly 2 edges. All nodes
+share the same statement text "S", so the pairwise feature tuples are
+byte-identical across all 4 worlds:
+
+- Edge 0: `("S", "S", "supports")` in all 4 worlds
+
+- Edge 1: `("S", "S", "retracts")` in all 4 worlds
+
+The worlds differ only in global graph topology (which node IDs the edges
+connect), producing a 2-2 verdict split:
+
+| World | Second edge | Verdict on B |
+|---|---|---|
+| W0 | (C, A, retracts) | refuted |
+| W1 | (C, B, retracts) | refuted |
+| W2 | (A, C, retracts) | verified |
+| W3 | (B, C, retracts) | verified |
+
+Any deterministic pairwise-only decision rule sees byte-identical input in
+all 4 worlds and must output the same verdict for all 4.
+With a 2-2 split, the maximum achievable accuracy is exactly **1/2** (2/4).
+
+Exhaustive enumeration of 202 deterministic decision trees with up to 2 probes
+confirms this ceiling: there is exactly 1 observable feature-group
+containing all 4 worlds, and the best any rule can do within that group
+is max(2, 2) = 2 correct out of 4.
+
+## F7: 1/4 < 1/2 < 3/4 Exact Non-Separability Witness
+
+Fixture: `fixtures/F7_threshold_impossibility_quarter_half_threequarters.json`
+
+Three claim nodes with exact rational scores:
+
+| Node | Score | True label | n0sys status |
+|---|---|---|---|
+| N_quarter | 1/4 | valid singleton | verified |
+| N_half | 1/2 | invalid contested competitor | refuted |
+| N_three_q | 3/4 | valid contested winner | verified |
+
+### Exhaustive threshold sweep
+
+The 7 interval partitions induced by {1/4, 1/2, 3/4} are:
+`< 1/4`, `= 1/4`, `(1/4, 1/2)`, `= 1/2`, `(1/2, 3/4)`, `= 3/4`, `> 3/4`.
+
+Under BOTH `<` and `<=` conventions (14 total threshold-convention pairs),
+**0** single global thresholds achieve 3/3 accuracy. The fundamental
+obstruction: score 1/4 is valid (must accept) and score 1/2 is invalid
+(must reject), but any threshold accepting 1/4 also accepts 1/2.
+
+### Split protocol result
+
+The n0sys split protocol (closure eligibility + contested arbitration)
+achieves exactly **3/3**: N_quarter verified (closure-valid singleton),
+N_half refuted (targeted by refutes edge from N_three_q), N_three_q
+verified (closure-valid contest winner).
+
+## F8: Retraction-Cache Invalidation (`n0sys/state.py`)
+
+`adjudication_state_hash` and `adjudication_transfer_state_hash` compute live
+adjudication cache keys over the promotion-aware proof closure, parallel
+proof edges, canonical claim-identity refutations, and transitive attacker
+proof closures.
+
+Across the 24 timeline queries (`retracts` and `refutes`, node and
+transfer), proof-hash caching produces **12** stale approvals after
+upstream withdrawal. Live state-hash caching matches live adjudication on
+**24/24** queries with zero stale approvals and preserves
+cache hits on unrelated graph appends.
+
+## Verification suite summary
+
+| Tool | Checks | Result |
+|---|---|---|
+| `verify_phase0.py` | 67 | PASS (Phase 0 non-regression) |
+| `mutate_phase0.py` | 112 mutants | ALL KILLED (Phase 0 non-regression) |
+| `verify_phase1.py` | 63 | PASS |
+| `mutate_phase1.py` | 94 mutants | ALL KILLED |
+| `independent_checks.py` | 27 | PASS (standard-library imports only) |
+
+| Campaign | Phase 0 killed | Phase 1 killed |
+|---|---|---|
+| Implementation mutations | 31 | 64 |
+| Verifier behaviour and input mutations | 4 | 4 |
+| Assertion sensitivity | 73 | 26 |
+| CLI mutations | 4 | 0 |
+| Checks with an implementation kill | 14/67 | 33/63 |
+
+An implementation kill requires a clean failure at the check named by the
+mutant. Each designated check must have an implementation kill. The crash
+controls verify that an unexpected exception earns no kill credit.
+
+All 5 tools run in 3 isolated Python modes (`-I -B`, `-I -O -B`,
+`-I -B -W error`) with byte-identical stdout.
+Strict CLI probes exit 2 with clean stderr.
+AST lint: 0 float/complex, 0 bare assert, 0 true division.
+Cleanliness scan: 0 internal IDs, 0 home paths, 0 em/en dashes.
+Zero `__pycache__`.

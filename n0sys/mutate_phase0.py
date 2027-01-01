@@ -1,15 +1,14 @@
 """n0sys Phase 0 in-memory adversarial mutation suite.
 
-Mutation-testing harness for n0sys/verify_phase0.py. Every mutation point
-declared in verify_phase0.MUTATION_POINTS is applied as a single textual
-mutation to the verifier source, the mutated verifier is re-executed
-ENTIRELY IN MEMORY (exec of the compiled source string, no temp files in
-the CWD or /tmp, no subprocesses, no bytecode caches), and the mutant's
+Each point in verify_phase0.MUTATION_POINTS patches either a runtime,
+model or tool function, or a verifier source site. The campaign runs the
+verifier in memory with no temporary files or bytecode caches,
+and the mutant's
 behavior is classified:
 
   killed        the mutant fails cleanly and the failure is attributed to
-                the targeted check (or CLI layer), the mutation is detected
-  survivor      the mutant behaves identically to the unmutated verifier,
+                the targeted check (or CLI layer) -- the mutation is detected
+  survivor      the mutant behaves identically to the unmutated verifier --
                 the mutation point is not load-bearing (gate failure)
   misattributed the mutant fails cleanly but the failure is blamed on the
                 wrong check / wrong layer (gate failure)
@@ -17,7 +16,7 @@ behavior is classified:
                 code set (gate failure)
 
 Gates: 0 survivors, 0 misattributed, 0 crashes, control run clean, and
-every registered check covered by at least one mutation point.
+a killed implementation mutant for every required semantic witness.
 
 "run" probes execute the mutant's full check suite (argv []); "cli" probes
 execute the mutant's main(argv) with adversarial flag vectors and compare
@@ -42,6 +41,9 @@ from contextlib import redirect_stderr, redirect_stdout
 # `python3 -I` removes the script directory from sys.path; bootstrap the
 # project root explicitly.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from n0sys.mutation_support import classify_run, scoped_mutation
+from n0sys.verification_receipts import mutation_campaign
 
 TOOL = "mutate_phase0"
 MY_SCHEMA_VERSION = "0.1.0"
@@ -107,7 +109,7 @@ def _load_reference():
     return module
 
 
-def _run_source(source, argv):
+def _run_source(source, argv, only=None):
     """Exec one verifier source in memory and run main(argv).
 
     Returns a behavior dict: exit code, captured stdout/stderr, parsed
@@ -131,13 +133,16 @@ def _run_source(source, argv):
     with redirect_stdout(out), redirect_stderr(err):
         try:
             exec(compile(source, VERIFY_PATH, "exec"), namespace)
+            if only is not None:
+                namespace["CHECKS"] = [(key, fn) for key, fn in namespace["CHECKS"] if key == only]
+                namespace["EXPECTED_CHECK_IDS"] = (only,)
             main_fn = namespace.get("main")
             if main_fn is None:
                 behavior["crash"] = "mutant defines no main()"
             else:
                 behavior["exit"] = main_fn(argv)
         except SystemExit as error:
-            behavior["exit"] = error.code if type(error.code) is int else 1
+            behavior["crash"] = "unexpected SystemExit: " + str(error.code)
         except Exception as error:
             behavior["crash"] = type(error).__name__ + ": " + str(error)
     behavior["stdout"] = out.getvalue()
@@ -153,49 +158,55 @@ def _run_source(source, argv):
     return behavior
 
 
-def _classify_run(point, behavior):
-    """Classify a full-suite ('run') probe mutant."""
-    if behavior["crash"] is not None:
-        return "crash", behavior["crash"]
-    exit_code = behavior["exit"]
-    if exit_code == 2:
-        return "misattributed", "CLI layer rejected the run probe"
-    if exit_code not in (0, 1):
-        return "crash", "exit code " + str(exit_code)
-    receipt = behavior["receipt"] or {}
-    failed = receipt.get("failed_check_ids") or []
-    if exit_code == 0:
-        return "survivor", "mutant passed the full suite"
-    if point["target"] in failed:
-        return "killed", ""
-    return "misattributed", (
-        "failed checks " + repr(failed) + " do not include target "
-        + point["target"]
-    )
+def _classify_run(point, behavior, expected_ids=None):
+    if expected_ids is None:
+        expected_ids = _load_reference().EXPECTED_CHECK_IDS
+    return classify_run(point, behavior, "verify_phase0", expected_ids)
 
 
-def _classify_cli(point, behavior):
-    """Classify an adversarial-CLI probe mutant against the strict spec."""
+def runtime_error_probe(target):
+    """Inject an unexpected exception into a genuine targeted verifier check."""
+    with open(VERIFY_PATH, encoding="utf-8") as handle:
+        source = handle.read()
+    reference = _load_reference()
+    fn = dict(reference.CHECKS)[target]
+    anchor = "def " + fn.__name__ + "():\n"
+    if source.count(anchor) != 1:
+        return False
+    source = source.replace(anchor, anchor + '    raise RuntimeError("mutation classification probe")\n', 1)
+    behavior = _run_source(source, [], only=target)
+    result, detail = _classify_run({"target": target}, behavior, (target,))
+    return result == "crash" and target in detail and "RuntimeError" in detail
+
+
+def _classify_cli(point, behavior, expected_ids):
+    """An admitted bad flag is a kill only when the process behaved cleanly."""
     if behavior["crash"] is not None:
         return "crash", behavior["crash"]
     exit_code = behavior["exit"]
     if exit_code not in (0, 1, 2):
-        return "crash", "exit code " + str(exit_code)
-    expect_exit = point["expect_exit"]
-    expect_err = point.get("expect_stderr_nonempty", True)
-    err_nonempty = behavior["stderr"] != ""
-    if exit_code == expect_exit and err_nonempty == expect_err:
-        return "survivor", (
-            "CLI behavior identical to spec on probe " + repr(point["argv"])
-        )
+        return "crash", "unexpected CLI exit"
+    stderr = behavior["stderr"]
+    stdout = behavior["stdout"]
+    diagnostic = "verify_phase0: error: "
+    if not stdout:
+        if stderr and (not stderr.startswith(diagnostic) or len(stderr.splitlines()) != 1):
+            return "crash", "unexpected CLI diagnostic"
+        if exit_code == 2 and stderr:
+            return "survivor", "CLI still rejects the invalid flags"
+        return "killed", ""
+    if stderr:
+        return "crash", "unexpected CLI stderr"
+    if stdout.startswith("usage: verify_phase0 "):
+        return ("killed", "") if exit_code == 0 else ("crash", "invalid help exit")
+    status, detail = _classify_run(point, behavior, expected_ids)
+    if status == "crash":
+        return status, detail
     if exit_code == 1:
-        receipt = behavior["receipt"] or {}
-        failed = receipt.get("failed_check_ids") or []
-        cli_failed = [c for c in failed if c.startswith("chk_cli_")]
-        if not cli_failed:
-            return "misattributed", (
-                "suite failed on non-CLI checks " + repr(failed)
-            )
+        receipt = behavior["receipt"]
+        if not any(key.startswith("chk_cli_") and result["status"] == "FAIL"
+                   for key, result in receipt["results"].items()):
+            return "misattributed", "suite failed outside the CLI controls"
     return "killed", ""
 
 
@@ -217,27 +228,12 @@ def main(argv):
 
     reference = _load_reference()
     points = list(reference.MUTATION_POINTS)
-    check_ids = [cid for cid, _fn in reference.CHECKS]
-
-    # Coverage gate: every registered check must be targeted.
-    targeted = set(p["target"] for p in points)
-    uncovered = [cid for cid in check_ids if cid not in targeted]
-    print(
-        "COVERAGE checks="
-        + str(len(check_ids))
-        + " mutation_points="
-        + str(len(points))
-        + " uncovered="
-        + repr(uncovered)
-    )
-
-    # Control run: the unmutated verifier must pass cleanly in-memory.
+    unique_points = len({point["id"] for point in points}) == len(points)
     control = _run_source(source, [])
-    control_ok = (
-        control["crash"] is None
-        and control["exit"] == 0
-        and (control["receipt"] or {}).get("checks_failed") == 0
+    control_status, _ = _classify_run(
+        {"target": None}, control, reference.EXPECTED_CHECK_IDS
     )
+    control_ok = control_status == "survivor"
     print("CONTROL run exit=" + str(control["exit"]) + " ok=" + str(control_ok))
 
     # Control CLI probes: the unmutated CLI must match the strict spec.
@@ -261,21 +257,25 @@ def main(argv):
         if not spec_ok:
             control_ok = False
 
+    crash_probe_ok = runtime_error_probe("chk_f1_build_guards")
+    print("CONTROL RuntimeError classified_as_crash=" + str(crash_probe_ok))
     results = []
     for point in points:
-        mutated = prefix.replace(point["old"], point["new"], 1) + suffix
         try:
-            compile(mutated, VERIFY_PATH, "exec")
-        except SyntaxError as error:
-            results.append((point, "crash", "mutant does not compile: " + str(error)))
-            print("CRASH " + point["id"] + " :: does not compile")
-            continue
-        if point.get("probe") == "cli":
-            behavior = _run_source(mutated, point["argv"])
-            verdict, detail = _classify_cli(point, behavior)
-        else:
-            behavior = _run_source(mutated, [])
-            verdict, detail = _classify_run(point, behavior)
+            with scoped_mutation(point):
+                mutated = source
+                if "module" not in point:
+                    if point["old"] not in prefix:
+                        raise ValueError("verifier mutation site is missing")
+                    mutated = prefix.replace(point["old"], point["new"], 1) + suffix
+                if point.get("probe") == "cli":
+                    behavior = _run_source(mutated, point["argv"])
+                    verdict, detail = _classify_cli(point, behavior, reference.EXPECTED_CHECK_IDS)
+                else:
+                    behavior = _run_source(mutated, [])
+                    verdict, detail = _classify_run(point, behavior, reference.EXPECTED_CHECK_IDS)
+        except Exception as error:
+            verdict, detail = "crash", type(error).__name__ + ": " + str(error)
         results.append((point, verdict, detail))
         if verdict == "killed":
             print("KILLED " + point["id"])
@@ -288,9 +288,19 @@ def main(argv):
     survivors = [p["id"] for p, v, _d in results if v == "survivor"]
     misattributed = [p["id"] for p, v, _d in results if v == "misattributed"]
     crashes = [p["id"] for p, v, _d in results if v == "crash"]
+    semantic_covered = {point["target"] for point, verdict, _detail in results
+                        if verdict == "killed" and mutation_campaign(point) == "semantic"}
+    check_ids = set(reference.EXPECTED_CHECK_IDS)
+    uncovered = sorted(check_ids - semantic_covered)
+    print("COVERAGE semantic_checks=" + str(len(semantic_covered))
+          + " registered_checks=" + str(len(check_ids))
+          + " semantic_uncovered=" + repr(uncovered))
     gates_ok = (
         control_ok
-        and not uncovered
+        and crash_probe_ok
+        and unique_points
+        and semantic_covered <= check_ids
+        and set(reference.SEMANTIC_REQUIRED_CHECK_IDS) <= semantic_covered
         and len(survivors) == 0
         and len(misattributed) == 0
         and len(crashes) == 0
@@ -310,6 +320,12 @@ def main(argv):
         + " gates_ok="
         + ("true" if gates_ok else "false")
     )
+    campaigns = {}
+    for point, verdict, _detail in results:
+        name = mutation_campaign(point)
+        counts = campaigns.setdefault(name, {"total": 0, "killed": 0})
+        counts["total"] += 1
+        counts["killed"] += int(verdict == "killed")
     receipt = {
         "tool": TOOL,
         "schema_version": MY_SCHEMA_VERSION,
@@ -321,9 +337,11 @@ def main(argv):
         "survivor_ids": sorted(survivors),
         "misattributed_ids": sorted(misattributed),
         "crash_ids": sorted(crashes),
-        "uncovered_check_ids": sorted(uncovered),
+        "semantic_uncovered_check_ids": uncovered,
         "control_ok": control_ok,
         "gates_ok": gates_ok,
+        "campaigns": campaigns,
+        "runtime_error_probe": crash_probe_ok,
     }
     receipt["receipt_hash"] = _sha256_hex(_canonical_json(receipt))
     print(_canonical_json(receipt))

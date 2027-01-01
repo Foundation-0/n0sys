@@ -8,6 +8,7 @@ field values are validated as pure JSON data at construction time.
 import copy
 import hashlib
 import json
+from math import gcd
 from dataclasses import dataclass
 
 SCHEMA_VERSION = "0.1.0"
@@ -52,7 +53,10 @@ class GraphInvariantError(Exception):
 
 def canonical_json(obj):
     """Canonical deterministic JSON: sorted keys, no whitespace, ASCII-escaped."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    try:
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise GraphInvariantError("invalid_json", "canonical serialization failed") from error
 
 
 def sha256_hex(text):
@@ -60,40 +64,36 @@ def sha256_hex(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def validate_pure_json(value, path="$"):
+def validate_pure_json(value, path="$", *, _depth=0):
     """Reject anything that is not pure inert JSON data.
 
     Floating-point values, complex values, tuples, sets, bytes and non-string
     dict keys are all rejected: payloads and assumption predicates must be
     plain JSON data, never executable or inexact content.
     """
-    if value is None:
+    if _depth > 64:
+        raise GraphInvariantError("invalid_json", "JSON nesting exceeds 64 levels", {"path": path})
+    if value is None or type(value) in (bool, int, str):
         return
-    if isinstance(value, bool):
-        return
-    if isinstance(value, int):
-        return
-    if isinstance(value, float):
+    if type(value) is float:
         raise GraphInvariantError(
             "invalid_json",
             "inexact numeric values are forbidden in records",
             {"path": path},
         )
-    if isinstance(value, str):
-        return
-    if isinstance(value, list):
+    if type(value) is list:
         for index, item in enumerate(value):
-            validate_pure_json(item, path + "[" + str(index) + "]")
+            validate_pure_json(item, path + "[" + str(index) + "]", _depth=_depth + 1)
         return
-    if isinstance(value, dict):
+    if type(value) is dict:
         for key, item in value.items():
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise GraphInvariantError(
                     "invalid_json",
                     "object keys must be strings",
                     {"path": path},
                 )
-            validate_pure_json(item, path + "." + key)
+            validate_pure_json(item, path + "." + key, _depth=_depth + 1)
         return
     raise GraphInvariantError(
         "invalid_json",
@@ -105,19 +105,74 @@ def validate_pure_json(value, path="$"):
 def canonical_assumptions(assumptions):
     """Validate, dedupe and canonically sort assumption predicates.
 
-    Returns a tuple of deep copies of the original predicate values sorted by
-    their canonical JSON form; exact duplicates (equal canonical form) are
-    removed. Deep copies guarantee stored records never alias caller-owned
-    data, so mutating a caller's assumptions after insertion cannot silently
-    mutate stored records (append-only holds from the moment of insertion).
+    Every predicate MUST be a JSON object (dict): structured assumption
+    predicates are objects, never bare scalars, so subset checks compare
+    well-formed structured data only. Returns a tuple of deep copies of the
+    original predicate values sorted by their canonical JSON form; exact
+    duplicates (equal canonical form) are removed. Deep copies guarantee
+    stored records never alias caller-owned data, so mutating a caller's
+    assumptions after insertion cannot silently mutate stored records
+    (append-only holds from the moment of insertion).
     """
+    if type(assumptions) not in (list, tuple):
+        raise GraphInvariantError("invalid_json", "assumptions must be a list or tuple")
     seen = {}
     for predicate in assumptions:
+        if type(predicate) is not dict:
+            raise GraphInvariantError(
+                "invalid_json",
+                "assumption predicates must be JSON objects",
+                {"path": "$.assumptions"},
+            )
         validate_pure_json(predicate, "$.assumptions")
         key = canonical_json(predicate)
         if key not in seen:
             seen[key] = copy.deepcopy(predicate)
     return tuple(seen[key] for key in sorted(seen.keys()))
+
+
+CLAIM_BINDING_KEYS = ("alpha_star", "domain_tag", "family")
+
+
+def claim_binding_error(claim):
+    """Validate a structured claim binding; return None or a reason string.
+
+    A structured claim binding is a JSON object with EXACTLY the keys
+    "family" (non-empty string), "alpha_star" (a {"num": int, "den": int}
+    rational object with den != 0) and "domain_tag" (non-empty string). It
+    records, in machine-checkable form, the exact conclusion an
+    exact_certificate proof asserts the node carries, so the certified
+    numerical threshold can be bound to the node's claim.
+    """
+    if not isinstance(claim, dict):
+        return "structured claim binding must be a JSON object"
+    if sorted(claim.keys()) != sorted(CLAIM_BINDING_KEYS):
+        return "structured claim binding must have exactly the keys " + repr(
+            sorted(CLAIM_BINDING_KEYS)
+        )
+    family = claim.get("family")
+    if not isinstance(family, str) or family == "":
+        return "structured claim binding family must be a non-empty string"
+    domain_tag = claim.get("domain_tag")
+    if not isinstance(domain_tag, str) or domain_tag == "":
+        return "structured claim binding domain_tag must be a non-empty string"
+    alpha_star = claim.get("alpha_star")
+    if not isinstance(alpha_star, dict) or sorted(alpha_star.keys()) != ["den", "num"]:
+        return "structured claim binding alpha_star must be a num/den object"
+    num = alpha_star.get("num")
+    den = alpha_star.get("den")
+    if type(num) is not int or type(den) is not int or den == 0:
+        return "structured claim binding alpha_star must use plain integers with den != 0"
+    if den < 0 or gcd(num, den) != 1:
+        return "structured claim binding alpha_star must be reduced with positive denominator"
+    return None
+
+
+def exact_claim_statement(claim):
+    """Canonical display of the only registered exact conclusion type."""
+    alpha = claim["alpha_star"]
+    return ("The sharp threshold of the " + claim["family"]
+            + " pencil is alpha_star = " + str(alpha["num"]) + "/" + str(alpha["den"]))
 
 
 def assumption_keys(assumptions):
@@ -140,9 +195,9 @@ def node_content(kind, source_rev, locator, subject, statement, assumptions,
         "locator": locator,
         "subject": subject,
         "statement": statement,
-        "assumptions": list(assumptions),
+        "assumptions": copy.deepcopy(list(assumptions)),
         "domain_tag": domain_tag,
-        "payload": payload,
+        "payload": copy.deepcopy(payload),
         "seq": seq,
     }
 
@@ -158,7 +213,7 @@ def edge_content(edge_kind, src_id, dst_id, source_rev, locator, scope,
         "source_rev": source_rev,
         "locator": locator,
         "scope": scope,
-        "assumptions_required": list(assumptions_required),
+        "assumptions_required": copy.deepcopy(list(assumptions_required)),
         "dependency_closure_hash": dependency_closure_hash,
         "seq": seq,
     }

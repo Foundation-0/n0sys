@@ -1,4 +1,4 @@
-"""n0sys: append-only content-addressed evidence graph.
+"""n0sys Phase 0: append-only content-addressed evidence graph.
 
 Public package surface: the canonical schema (ClaimNode, EvidenceEdge,
 GraphInvariantError), the append-only EvidenceGraph with fail-closed
